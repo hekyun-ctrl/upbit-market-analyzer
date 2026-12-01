@@ -44,7 +44,8 @@ class StopNoiseTests(unittest.TestCase):
                 setup = dict(strategy=strategy, structure_anchor=80000.-d*90)
                 with patch.object(m, "ENTRY_REFINEMENT_MODE", "structure_cost"):
                     old = m.calculate_plan(s["prices"], d, setup, native_state=s)
-                with patch.object(m, "ENTRY_REFINEMENT_MODE", "capture"):
+                with patch.object(m, "ENTRY_REFINEMENT_MODE", "capture"), \
+                     patch.object(m, "STRUCTURE_FIRST_ENABLED", False):
                     new = m.calculate_plan(s["prices"], d, setup, native_state=s)
                 with self.subTest(direction=d, strategy=strategy):
                     self.assertIsNotNone(old)
