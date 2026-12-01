@@ -2017,4 +2017,6 @@ def run():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    from lbank_market_read import start_market_reader
+    start_market_reader()
     run()
