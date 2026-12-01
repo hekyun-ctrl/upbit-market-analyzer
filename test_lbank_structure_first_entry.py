@@ -35,3 +35,29 @@ class StructureFirstEntryTests(unittest.TestCase):
         self.assertEqual(confirmation_age(True,{"structural_target_policy":POLICY}),15)
         self.assertEqual(confirmation_age(False,{"structural_target_policy":POLICY}),30)
         self.assertEqual(confirmation_age(True,{}),30)
+
+class StructureFirstMonitorIntegrationTests(unittest.TestCase):
+    def test_realistic_target_and_risk_caps_or_unknown_room(self):
+        from unittest.mock import patch
+        import lbank_futures_monitor as m
+        from test_lbank_entry_geometry import state
+        from test_lbank_entry_refinement import complete_minutes
+        for d in (1,-1):
+            s=complete_minutes(state())
+            key="high" if d==1 else "low"
+            s["five_bars"][10][key]=80000+d*400
+            # Isolate the target/fee logic from validity of the synthetic timestamps.
+            with patch.multiple(m, ENTRY_REFINEMENT_MODE="capture", STRUCTURE_FIRST_ENABLED=True), \
+                 patch.object(m,"native_entry_geometry",return_value={"stop_floor_fraction":.0005,"atr5":80.}), \
+                 patch.object(m,"ranked_entry_evidence",side_effect=lambda *args,**kwargs: dict(
+                    ready=True,location_ok=True,extension_atr=.7,atr5=80.,max_extension_atr=2.5,
+                    atr_target_exception=False,may_override_single_pivots=False,overrides=[])):
+                plan=m.calculate_plan(s["prices"],d,dict(strategy="breakout"),native_state=s)
+                self.assertIsNotNone(plan)
+                self.assertEqual(plan["target2"],80000+d*400)
+                self.assertGreaterEqual(plan["rr1"],1.5)
+                self.assertLess(plan["rr1"],2.)
+                self.assertLessEqual(plan["net_loss"],m.REF_BALANCE*m.RISK_FRACTION)
+                self.assertLessEqual(plan["margin"],m.REF_BALANCE*m.MAX_MARGIN_FRACTION)
+                s["five_bars"][10][key]=80000+d*10
+                self.assertIsNone(m.calculate_plan(s["prices"],d,dict(strategy="breakout"),native_state=s))
