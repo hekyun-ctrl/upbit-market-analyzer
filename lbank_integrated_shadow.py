@@ -119,6 +119,32 @@ class IntegratedShadow:
             return dict(result,reason="extended_from_trigger")
         return dict(result,reason="shadow_qualified",eligible=True)
 
+    def early_minute_candidates(self, one, five, quote, atr1, atr5, plans):
+        """Independent closed-1m research only, even before a 5m structure aligns.
+        Preserve the original A/B/C plans and compare additional candidates separately.
+        """
+        last, prior = one[-1], one[-4:-1]
+        close = last["close"]
+        threshold = max(close*.0001, .18*atr1)
+        high = max(b["high"] for b in prior)
+        low = min(b["low"] for b in prior)
+        up = min(close-last["open"], close-high, quote-high) >= threshold
+        down = min(last["open"]-close, low-close, low-quote) >= threshold
+        fade = (down and prior[-1]["close"] > prior[0]["close"]
+                and last["high"] < max(b["high"] for b in prior))
+        allowed = {"A": fade, "B": down, "C": up}
+        result = []
+        for base in plans:
+            name, d = base["strategy"], base["direction"]
+            if base["reason"] != "structure_not_aligned" or not allowed[name]:
+                continue
+            p = self._plan(name, d, quote, one, five, atr1, atr5)
+            p.update(variant="early_closed_1m_v1", base_reason=base["reason"],
+                     approval=False, execution_verified=False,
+                     funding_verified=False, performance_claim=False)
+            result.append(p)
+        return result
+
     def _forward(self, one, at):
         outcomes=[]
         for k,event in list(self.pending.items()):
@@ -135,11 +161,11 @@ class IntegratedShadow:
                     # Adverse gap at a stop is modeled at the worse open.
                     x=(min(s,b["open"]) if d==1 else max(s,b["open"])) if stop else t
                     outcomes.append(dict(event,outcome=kind,net_r=None if stop and target else
-                        net(d,e,x,stop)/(-net(d,e,s,True)),execution_verified=False))
+                        net(d,e,x,stop)/(-net(d,e,s,True)),execution_verified=False, funding_verified=False, performance_claim=False))
                     del self.pending[k]
                     break
                 if event["next"]>=event["end"]:
-                    outcomes.append(dict(event,outcome="timeout",net_r=net(d,e,b["close"])/(-net(d,e,s,True)),execution_verified=False))
+                    outcomes.append(dict(event,outcome="timeout",net_r=net(d,e,b["close"],True)/(-net(d,e,s,True)),execution_verified=False, funding_verified=False, performance_claim=False))
                     del self.pending[k]
                     break
             if k in self.pending and at>=event["end"]+120:
@@ -187,11 +213,21 @@ class IntegratedShadow:
                         first=(int(at//60)+1)*60
                         self.pending[key]=dict(plan,first=first,next=first,end=first+HORIZON,decision_at=at)
                         self.seen[key]=at
+            early = self.early_minute_candidates(one, five, quote, atr1, atr5, plans)
+            for plan in early:
+                d = plan["direction"]
+                if plan.get("trigger") and plan.get("stop") and plan.get("target") and d*(plan["target"]-quote)>0:
+                    key=("early_"+plan["strategy"],five[-1]["start"])
+                    if key not in self.seen and len(self.pending)<128:
+                        first=(int(at//60)+1)*60
+                        self.pending[key]=dict(plan,first=first,next=first,end=first+HORIZON,decision_at=at)
+                        self.seen[key]=at
             self.seen={k:v for k,v in self.seen.items() if at-v<7200}
             self.last_minute=one[-1]["start"]
             order=["C","A","B"] if self.direction==1 else ["B","A","C"] if self.direction==-1 else ["A","B","C"]
             return dict(base,ready=True,direction=self.direction,phase=self.phase,anchor=self.anchor,
                         bar=five[-1]["start"],minute=self.last_minute,quote=quote,
-                        priority=order,early_transition={"long":early_up,"short":early_down},plans=plans,pending=len(self.pending),reason="research_only"),outcomes
+                        priority=order,early_transition={"long":early_up,"short":early_down},plans=plans,
+                        early_minute_plans=early,pending=len(self.pending),reason="research_only"),outcomes
         except (KeyError,TypeError,ValueError,IndexError,OverflowError,ZeroDivisionError):
             return dict(base,reason="invalid_evidence"),[]

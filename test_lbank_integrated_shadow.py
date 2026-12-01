@@ -108,5 +108,26 @@ class IntegratedShadowTests(unittest.TestCase):
         self.assertEqual(engine.step(state)[0],result)
 
 
+class EarlyMinuteTests(unittest.TestCase):
+    def test_separate_early_routes_both_directions_never_approve(self):
+        one=[bar(60*i,60000,60005,59995,60000) for i in range(1,5)]
+        one.append(bar(300,60000,60040,59998,60035))
+        five=[bar(300*i,60000,60400,59600,60000) for i in range(1,7)]
+        base=[dict(strategy=n,direction=d,reason="structure_not_aligned")
+              for n,d in (("A",-1),("B",-1),("C",1))]
+        engine=IntegratedShadow()
+        got=engine.early_minute_candidates(one,five,60035,10,30,base)
+        self.assertEqual([x["strategy"] for x in got],["C"])
+        self.assertFalse(got[0]["approval"])
+        self.assertEqual(got[0]["variant"],"early_closed_1m_v1")
+        mirror=lambda rows:[dict(b,open=120000-b["open"],close=120000-b["close"],
+                    high=120000-b["low"],low=120000-b["high"]) for b in rows]
+        got=engine.early_minute_candidates(mirror(one),mirror(five),59965,10,30,base)
+        self.assertEqual([x["strategy"] for x in got],["B"])
+        self.assertFalse(got[0]["approval"])
+        self.assertEqual(engine.early_minute_candidates(one,five,60000,10,30,base),[])
+        base[-1]["reason"]="shadow_qualified"
+        self.assertEqual(engine.early_minute_candidates(one,five,60035,10,30,base),[])
+
 if __name__=="__main__":
     unittest.main()

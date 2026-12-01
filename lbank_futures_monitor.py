@@ -37,6 +37,7 @@ from lbank_native_candles import NativeCandleThread
 from lbank_native_entry import NativeEntryFeed, native_context_gate, SOURCE as NATIVE_SOURCE
 from lbank_trend_route import rank_entry_routes
 from lbank_integrated_shadow import IntegratedShadow
+from lbank_rsi_forward import RsiForwardAudit
 from lbank_trend_early_notice import trend_onset_preview, record_delivered_preview
 from lbank_fast_resumption import detect_fast_resumption
 from lbank_trend_runner import format_runner_alert, POLICY_VERSION, atr_wilder
@@ -835,6 +836,8 @@ def review_setup(prices, native_state, diagnostics, crossing=None):
             scenario = assess_candidate(prices, setup["direction"], setup,
                                         native_state=native_state, diagnostics=detail)
             review["reason"] = detail.get("reason", "unknown")
+            if detail.get("rsi_veto_counterfactual") is not None:
+                review["rsi_veto_counterfactual"] = detail["rsi_veto_counterfactual"]
             if scenario is not None:
                 review["risk_plan"] = {k: scenario[k] for k in (
                     "price", "stop", "target1", "target2", "rr1", "rr2")}
@@ -1278,6 +1281,13 @@ def run():
     last_setup_key = None
     pressure_observer = PressureObserver()
     integrated_shadow = IntegratedShadow()
+    rsi_forward = RsiForwardAudit()
+    def record_rsi_forward(diagnostic, at):
+        try:
+            for event in rsi_forward.record(diagnostic, at):
+                LOG.info("RSI_VETO_FORWARD_START %s", json.dumps(event, sort_keys=True))
+        except Exception as exc:
+            LOG.warning("RSI_VETO_FORWARD_RECORD_FAILED exception=%s live_gates_unchanged=true", type(exc).__name__)
     integrated_last_key = None
     observed_ready_key = None
     first_ready_observed_at = None
@@ -1303,6 +1313,11 @@ def run():
             native_state, native_diag = native_feed.snapshot(now, price)
             native_key = completed_key(native_state)
             # Independent research engine: no new live permissions or sends.
+            try:
+                for event in rsi_forward.observe(native_state, now):
+                    LOG.info("RSI_VETO_FORWARD_OUTCOME %s", json.dumps(event, sort_keys=True))
+            except Exception as exc:
+                LOG.warning("RSI_VETO_FORWARD_FAILED exception=%s live_gates_unchanged=true", type(exc).__name__)
             if native_key is not None and native_key != integrated_last_key:
                 try:
                     integrated, integrated_outcomes = integrated_shadow.step(native_state)
@@ -1589,6 +1604,7 @@ def run():
                 # prior candidate must not conceal other early opportunities.
                 audit_diagnostics = {}
                 audit_plan = review_setup(native_state["prices"],native_state,audit_diagnostics)
+                record_rsi_forward(audit_diagnostics, now)
                 LOG.info("STRUCTURE_FIRST_PARALLEL_WATCH %s",json.dumps(dict(
                     bar=native_key[0],reason=audit_diagnostics.get("reason"),
                     candidates=audit_diagnostics.get("candidates",[]),
@@ -1636,6 +1652,7 @@ def run():
                         plan = confirm_watch(prices, watch["plan"], age,
                                              native_state=native_state,
                                              diagnostics=confirm_diag)
+                        record_rsi_forward(confirm_diag, now)
                         if plan is not None and capture_entries:
                             retry = stopped_retry_allowed(now, plan["side"], alert_state, plan)
                             guard_ok, guard_reason, guard_evidence = capture_entry_guard(
@@ -1834,6 +1851,7 @@ def run():
                     if crossing is not None:
                         reviewed_crossings.add(crossing_key)
                     proposal = review_setup(prices, native_state, rejection, crossing)
+                    record_rsi_forward(rejection, now)
                     if capture_entries:
                         if rejection.get("reason") == "price_deviation":
                             if quote_deviation is None:
