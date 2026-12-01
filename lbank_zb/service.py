@@ -20,6 +20,7 @@ from .core import Costs, D, dec, dumps, digest
 from .journal import EventStore
 from .live import LiveEngine
 from .public import PublicClient
+from .funding_history import FundingHistoryThread
 
 LOG = logging.getLogger('lbank_zb_engine')
 
@@ -59,6 +60,7 @@ class EngineThread(threading.Thread):
         self.evidence = None
         self.last_evidence = 0
         self.last_log = 0
+        self.funding_history = FundingHistoryThread(Path(self.state_path).with_name('lbank_zb_funding_history.json'))
 
     def poll(self, store, now):
         refresh = self.evidence is None or now - self.last_evidence >= 300
@@ -122,6 +124,8 @@ class EngineThread(threading.Thread):
             report.update({'paper_outbound_enabled': False, 'orders_enabled': False,
                            'cost_evidence': dict(self.evidence['record'], candle_volume_unit=units_status),
                            'candle_independence_audit': candles,
+                           'settled_rate_archive': dict(self.funding_history.latest),
+                           'formal_entry_publication_enabled': False,
                            'native_1m': len(store.engine.one), 'native_5m': len(store.engine.five),
                            'native_cursor': getattr(store.engine, 'native_cursor', None),
                            'candle_volume_unit_status': units_status})
@@ -137,6 +141,7 @@ class EngineThread(threading.Thread):
             unknown = Costs(None, None, D(2), None, None, None, None)
             store = EventStore(self.state_path, LiveEngine(unknown))
             CandleAuditThread(self.native_path, self.audit_path).start()
+            self.funding_history.start()
             LOG.info('ZB_ENGINE_STARTED commit=%s paper_outbound=false orders=false', os.getenv('RAILWAY_GIT_COMMIT_SHA', 'unknown'))
             failures = 0
             while True:

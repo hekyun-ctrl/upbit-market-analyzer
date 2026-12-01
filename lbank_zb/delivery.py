@@ -38,7 +38,13 @@ class Dispatcher:
             db.execute("UPDATE outbox SET status='EXPIRED' WHERE kind='READY' AND expires<? AND status IN ('PENDING','FAILED','DISABLED')", (now,))
         if not self.enabled or self.sender is None:
             return 0
-        rows = db.execute("SELECT key,payload,attempts,status FROM outbox WHERE status IN ('PENDING','FAILED') OR (status='UNKNOWN' AND kind IN ('HARD_STOP','STRUCTURE_INVALIDATED','TRAIL_ALREADY_CROSSED','EXIT_REQUIRED')) ORDER BY rowid LIMIT ?", (limit,)).fetchall()
+        rows = db.execute("""SELECT o.key,o.payload,o.attempts,o.status FROM outbox o
+          LEFT JOIN delivery_meta m ON m.key=o.key
+          WHERE (o.status IN ('PENDING','FAILED') OR
+            (o.status='UNKNOWN' AND o.kind IN ('HARD_STOP','STRUCTURE_INVALIDATED','TRAIL_ALREADY_CROSSED','EXIT_REQUIRED')))
+            AND (m.next_try IS NULL OR m.next_try<=?)
+          ORDER BY CASE WHEN o.kind IN ('HARD_STOP','STRUCTURE_INVALIDATED','TRAIL_ALREADY_CROSSED','EXIT_REQUIRED') THEN 0 ELSE 1 END,
+            o.rowid LIMIT ?""", (now, limit)).fetchall()
         count = 0
         for key, payload, attempts, previous_status in rows:
             event = json.loads(payload)

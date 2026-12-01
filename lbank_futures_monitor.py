@@ -1814,7 +1814,8 @@ def run():
                                              plan["target1"], plan["target2"],
                                              plan["rr1"], reverse_exception)
                                 else:
-                                    LOG.warning("ENTRY REVIEW SEND FAILED")
+                                    LOG.warning("ENTRY REVIEW SEND FAILED strategy=%s side=%s transport_class=%s no_blind_retry=true",
+                                                plan.get("strategy"), side, TELEGRAM_DELIVERY.last_class)
                                     LOG.info("ENTRY_DELIVERY_LATENCY %s", json.dumps({
                                         "strategy": plan.get("strategy"),
                                         "route": plan.get("entry_route", "legacy"),
