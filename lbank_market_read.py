@@ -8,6 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LOG = logging.getLogger("lbank_market_read")
 PERIODS = {"1m":60,"5m":300,"15m":900,"1h":3600,"4h":14400}
@@ -90,14 +91,20 @@ def make_handler(path):
             self.end_headers()
             self.wfile.write(payload)
         def do_GET(self):
-            if self.path==ROOT:
+            # Browser links and proxies may add a trailing slash or query string.
+            # Root is a safe alias for the public BTCUSDT summary.
+            try:
+                path_only=urlsplit(self.path).path.rstrip("/").lower() or "/"
+            except ValueError:
+                return self.reply(400,{"error":"invalid_request"})
+            if path_only in ("/",ROOT):
                 names=list(PERIODS)
                 compact=True
-            elif self.path in [ROOT+"/"+k for k in PERIODS]:
-                names=[self.path.rsplit("/",1)[1]]
+            elif path_only in [ROOT+"/"+k for k in PERIODS]:
+                names=[path_only.rsplit("/",1)[1]]
                 compact=False
             else:
-                return self.reply(404,{"error":"not_found"})
+                return self.reply(404,{"error":"not_found","valid_paths":["/",ROOT]+[ROOT+"/"+k for k in PERIODS]})
             try:
                 data=snapshot(path,names,compact=compact)
             except (sqlite3.Error,OSError,ValueError):

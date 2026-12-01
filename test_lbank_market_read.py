@@ -48,3 +48,29 @@ class MarketReadTest(unittest.TestCase):
         with self.assertRaises(sqlite3.Error):
             snapshot(p,["1m"],now=1500)
         self.assertFalse(p.exists())
+
+    def test_http_root_alias_query_and_trailing_slash(self):
+        import json
+        import threading
+        import urllib.request
+        import urllib.error
+        from http.server import HTTPServer
+        server=HTTPServer(("127.0.0.1",0),make_handler(self.path))
+        worker=threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        try:
+            base="http://127.0.0.1:"+str(server.server_port)
+            for suffix in ("/","/market/btcusdt","/market/btcusdt/","/market/BTCUSDT?pretty=1"):
+                with urllib.request.urlopen(base+suffix,timeout=3) as response:
+                    body=json.load(response)
+                    self.assertEqual(body["symbol"],"BTCUSDT")
+                    self.assertEqual(set(body["intervals"]),{"1m","5m","15m","1h","4h"})
+            with urllib.request.urlopen(base+"/market/btcusdt/1m/?x=1",timeout=3) as response:
+                self.assertEqual(set(json.load(response)["intervals"]),{"1m"})
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(base+"/account",timeout=3)
+            self.assertEqual(error.exception.code,404)
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(3)
