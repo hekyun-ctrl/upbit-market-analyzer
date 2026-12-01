@@ -1,0 +1,1 @@
+2026-12-02 KST: verify a second independent on-demand public market candle retrieval.
