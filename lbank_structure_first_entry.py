@@ -21,7 +21,7 @@ def structural_targets(direction, entry, barriers, atr, observed_range):
     # Keep both exits within the observed first obstacle. Target2 is the
     # obstacle itself, not an extrapolation beyond it.
     barrier = levels[0]
-    buffer = max(entry*.00015, atr*.08)
+    buffer = max(entry*.00016, atr*.08)
     t1 = barrier-d*buffer
     t2 = barrier
     if d*(t1-entry)<=0 or abs(t2-entry)>1.5*observed_range:
