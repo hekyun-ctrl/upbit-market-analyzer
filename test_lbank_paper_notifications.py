@@ -88,7 +88,10 @@ class PaperNotificationsTests(unittest.TestCase):
         # its new behavior is covered by entry reassessment/freshness tests.
         # 2026-12-01: opt-in structure-first targets and early reclaim route;
         # the reviewed changed functions are pinned; money and delivery gates remain pinned.
-        expected={'calculate_plan': '97217ebbaeefe7f668a843e3bdf7e34656e54835ec4d0d20a6599e40604a2332', 'classify': '5ddb94ad9964f0e8a0289bcbf013f8e4a1c73aefd74f26db74f4b507af106d10', 'assess_candidate': '40d92add4e1b2681bf787b6ef4deedc79f7f56ea2d474385732b942c2a464ef6', 'alert_gate': '7acc5aea139cc7239616caf74e48fb7bdad06e79ec608afac8c0b64c3b9ed48b', 'record_alert': '7b0ddd57e17180fc5228cfc5aeb7dcb65777644aeadb919e514da800610cb300'}
+        # 2026-12-02: RSI-veto counterfactual logs a hypothetical cost/target plan,
+        # without approving a watch or confirmation; delivery, RSI direction and risk
+        # thresholds are unchanged. The shadow regression tests below enforce this.
+        expected={'calculate_plan': 'c6bd6adbe48a75b08be8a8e8df7ce82260e2899847891b03310dea6ee4c039d0', 'classify': '572e022298efafb9d96f2b92602a7c05f16ea50ae59851cea28ba89fdc2a1bc5', 'assess_candidate': '6b64709a57b1cabe92413a8e3c39a39e8c81aa30c7585d809b223b53b958879b', 'alert_gate': '7acc5aea139cc7239616caf74e48fb7bdad06e79ec608afac8c0b64c3b9ed48b', 'record_alert': '7b0ddd57e17180fc5228cfc5aeb7dcb65777644aeadb919e514da800610cb300', 'confirm_watch': 'aa57555bee9fde89332727d8046244d4de2501a3da28594620235b9cd888dff8'}
         src=Path('lbank_futures_monitor.py').read_text()
         current={n.name:hashlib.sha256(ast.get_source_segment(src,n).encode()).hexdigest()
                  for n in ast.parse(src).body
@@ -99,6 +102,59 @@ class PaperNotificationsTests(unittest.TestCase):
         files={'lbank_public_techniques.py': 'c9ff5a3f2bd6a72651b878b372385796c094300544b56ce4b3740bc108928b61', 'lbank_rsi_divergence.py': '602a4faae7cff60ecb33cc0fd21ae20953e69e4b89acc2bba62979c49737f269', 'lbank_performance.py': '8386b38bda3d4bfd93a6efb6490efb482ef69077706e553ebff4e3ba687ff7be'}
         for f,sha in files.items():self.assertEqual(hashlib.sha256(Path(f).read_bytes()).hexdigest(),sha)
 
+
+
+class RsiVetoCounterfactualTests(unittest.TestCase):
+    def test_rsi_veto_remains_a_veto_for_both_directions(self):
+        from unittest.mock import patch
+        import lbank_futures_monitor as monitor
+        hypothetical = dict(price=100., stop=101., target1=98.,
+                            target2=97., rr1=1.6, rr2=2.5)
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                state = dict(quote=100., last5_start=300,
+                             minute_bars=[dict(start=540)],
+                             rsi5=dict(rsi=[50., 50.-direction]))
+                setup = dict(strategy="breakout", level=100.)
+                diagnostics = {}
+                with patch.object(monitor, "ENTRY_REFINEMENT_MODE", "capture"), \
+                     patch.object(monitor, "native_context_gate", return_value=(True, "ok", {})), \
+                     patch.object(monitor, "calculate_plan", return_value=hypothetical) as planner:
+                    result = monitor.assess_candidate([100.]*60, direction, setup,
+                                                      native_state=state, diagnostics=diagnostics)
+                self.assertIsNone(result)
+                self.assertEqual(diagnostics["reason"], "rsi_direction")
+                evidence = diagnostics["rsi_veto_counterfactual"]
+                self.assertFalse(evidence["approval"])
+                self.assertFalse(evidence["outcome_verified"])
+                self.assertTrue(evidence["live_gate_unchanged"])
+                self.assertTrue(evidence["risk_plan_available"])
+                self.assertEqual(evidence["risk_plan"], hypothetical)
+                planner.assert_called_once_with([100.]*60, direction, setup=setup,
+                                                native_state=state, record_barrier_audit=False)
+
+    def test_shadow_is_capture_only_and_fail_closed(self):
+        from unittest.mock import patch
+        import lbank_futures_monitor as monitor
+        state = dict(quote=100., last5_start=300,
+                     minute_bars=[dict(start=540)], rsi5=dict(rsi=[50., 51.]))
+        reason = "5m_rsi_direction_mismatch_or_flat"
+        setup = dict(strategy="breakout")
+        with patch.object(monitor, "ENTRY_REFINEMENT_MODE", "legacy"), \
+             patch.object(monitor, "calculate_plan") as planner:
+            self.assertIsNone(monitor.rsi_rejection_shadow([100.]*60, -1, setup,
+                                                          state, reason, "watch"))
+            planner.assert_not_called()
+        with patch.object(monitor, "ENTRY_REFINEMENT_MODE", "capture"), \
+             patch.object(monitor, "calculate_plan", side_effect=RuntimeError):
+            self.assertIsNone(monitor.rsi_rejection_shadow([100.]*60, -1, setup,
+                                                          state, reason, "confirm"))
+        with patch.object(monitor, "ENTRY_REFINEMENT_MODE", "capture"), \
+             patch.object(monitor, "calculate_plan", return_value=None):
+            evidence = monitor.rsi_rejection_shadow([100.]*60, -1, setup,
+                                                   state, reason, "confirm")
+            self.assertFalse(evidence["approval"])
+            self.assertFalse(evidence["risk_plan_available"])
 
 
 if __name__=='__main__':unittest.main()
