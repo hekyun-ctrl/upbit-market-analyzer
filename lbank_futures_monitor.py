@@ -1244,6 +1244,8 @@ def run():
     observed_ready_key = None
     first_ready_observed_at = None
     capture_entries = ENTRY_REFINEMENT_MODE == "capture"
+    LOG.info("STRUCTURE_FIRST_START policy=%s active=%s live_min_rr=1.5 research_min_rr=1.2 min_watch_age=%s auto_orders=false",
+             STRUCTURAL_TARGET_POLICY, structure_first_active(), 15 if structure_first_active() else 30)
     previous_entry_quote = None
     quote_deviation = None
     route_key = None
