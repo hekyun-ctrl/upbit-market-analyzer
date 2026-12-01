@@ -1,0 +1,32 @@
+name: Read public BTCUSDT candles
+on:
+  push:
+    branches: [market-read-verification]
+    paths:
+      - '.github/workflows/lbank-market-read.yml'
+      - 'market-read-request.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: lbank-market-read
+  cancel-in-progress: true
+jobs:
+  market-read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Retrieve and validate closed public market data
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json,time,urllib.request
+          base='https://lbank-btc-futures-monitor-production.up.railway.app/market/btcusdt'
+          for interval in ('1m','5m','15m','1h','4h'):
+              with urllib.request.urlopen(base+'/'+interval,timeout=8) as r:
+                  body=json.loads(r.read(1000000))
+              assert body['venue']=='LBank' and body['symbol']=='BTCUSDT' and body['closed_only'] is True
+              data=body['intervals'][interval]
+              assert len(data['bars'])<=250
+              print('MARKET_READ '+json.dumps({'interval':interval,'retrieved_epoch':int(time.time()),'snapshot':body},separators=(',',':')),flush=True)
+          PY
