@@ -19,7 +19,7 @@ class MarketReadTest(unittest.TestCase):
         self.add(60,60)
         self.add(60,180)
         self.add(60,240,"forming")
-        r=read_bars(self.db,60,300,5)
+        r=read_bars(self.db,60,316,5)
         self.assertEqual(r["status"],"stale_or_missing")
         self.assertEqual(r["consecutive_latest_bars"],0)
         self.assertEqual(r["bar_count"],2)
