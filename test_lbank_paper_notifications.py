@@ -86,7 +86,9 @@ class PaperNotificationsTests(unittest.TestCase):
         # research accounting and default activation remain unchanged.
         # confirm_watch deliberately carries frozen quote-crossing evidence;
         # its new behavior is covered by entry reassessment/freshness tests.
-        expected={'calculate_plan': '4f5c259210303188377d6a30ffc8bc4caf0d701fb14cf120175c749e41520398', 'classify': 'e3b5adafce1c7683c26c975e31eb5c3cb6db1b50775f6dd8f71d02aac46de9a5', 'assess_candidate': '40d92add4e1b2681bf787b6ef4deedc79f7f56ea2d474385732b942c2a464ef6', 'alert_gate': '7acc5aea139cc7239616caf74e48fb7bdad06e79ec608afac8c0b64c3b9ed48b', 'record_alert': '7b0ddd57e17180fc5228cfc5aeb7dcb65777644aeadb919e514da800610cb300'}
+        # 2026-12-01: opt-in structure-first targets and early reclaim route;
+        # the reviewed changed functions are pinned; money and delivery gates remain pinned.
+        expected={'calculate_plan': '97217ebbaeefe7f668a843e3bdf7e34656e54835ec4d0d20a6599e40604a2332', 'classify': '5ddb94ad9964f0e8a0289bcbf013f8e4a1c73aefd74f26db74f4b507af106d10', 'assess_candidate': '40d92add4e1b2681bf787b6ef4deedc79f7f56ea2d474385732b942c2a464ef6', 'alert_gate': '7acc5aea139cc7239616caf74e48fb7bdad06e79ec608afac8c0b64c3b9ed48b', 'record_alert': '7b0ddd57e17180fc5228cfc5aeb7dcb65777644aeadb919e514da800610cb300'}
         src=Path('lbank_futures_monitor.py').read_text()
         current={n.name:hashlib.sha256(ast.get_source_segment(src,n).encode()).hexdigest()
                  for n in ast.parse(src).body
