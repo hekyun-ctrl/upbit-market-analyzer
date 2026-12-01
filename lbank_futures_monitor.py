@@ -40,7 +40,7 @@ from lbank_integrated_shadow import IntegratedShadow
 from lbank_trend_early_notice import trend_onset_preview, record_delivered_preview
 from lbank_fast_resumption import detect_fast_resumption
 from lbank_trend_runner import format_runner_alert, POLICY_VERSION, atr_wilder
-from lbank_entry_quality import (confirmation_quality, direction_priority,
+from lbank_entry_quality import (confirmation_quality, direction_priority, confirmed_pivot_barriers,
                                  observed_target_room, POLICY as ENTRY_QUALITY_POLICY)
 from lbank_entry_priority import ranked_entry_evidence, POLICY as ENTRY_PRIORITY_POLICY
 from lbank_barrier_audit import BarrierAudit
@@ -63,7 +63,14 @@ from lbank_capture_risk_guard import entry_guard as capture_entry_guard, POLICY 
 from lbank_sealed_breakout import (sealed_breakout, arm_stopped_retry,
     stopped_retry_allowed, record_retry_state, POLICY as SEALED_BREAKOUT_POLICY)
 
+from lbank_structure_first_entry import (structural_targets, rr_tier,
+    confirmation_age, incident_guard, POLICY as STRUCTURAL_TARGET_POLICY)
+
 ENTRY_REFINEMENT_MODE = os.getenv('LBANK_ENTRY_REFINEMENT_MODE', 'legacy')
+STRUCTURE_FIRST_ENABLED = os.getenv("LBANK_STRUCTURE_FIRST_ENABLED", "false").lower() == "true"
+
+def structure_first_active():
+    return STRUCTURE_FIRST_ENABLED and ENTRY_REFINEMENT_MODE == "capture"
 if ENTRY_REFINEMENT_MODE not in ENTRY_REFINEMENT_MODES:
     raise ValueError('Unknown LBANK_ENTRY_REFINEMENT_MODE')
 
@@ -408,6 +415,11 @@ def calculate_plan(prices, direction, setup=None, native_state=None):
         return None
     ranked = (ranked_entry_evidence(native_state,direction,curr)
               if native_state is not None else None)
+    strict = structure_first_active() and native_state is not None
+    if strict and (not ranked or not ranked['ready'] or ranked['extension_atr'] > 1.5):
+        LOG.info("STRUCTURE_FIRST_REJECT reason=late_or_unverified_extension direction=%s price=%.1f evidence=%s",
+                 direction,curr,json.dumps(ranked,sort_keys=True))
+        return None
     if ranked and ranked['ready'] and not ranked['location_ok']:
         LOG.info("PLAN REJECT reason=entry_extended_from_native_ema strategy=%s direction=%s "
                  "price=%.1f extension_atr=%.3f limit_atr=%.1f",
@@ -444,18 +456,37 @@ def calculate_plan(prices, direction, setup=None, native_state=None):
     unit_loss = -net_pnl_per_btc(direction, curr, stop)
     if unit_loss <= 0:
         return None
-    t1 = minimum_net_rr_target(direction, curr, unit_loss, MIN_NET_RR)
-    t2 = minimum_net_rr_target(direction, curr, unit_loss, 2.5)
-    if t1 is None or t2 is None or t1 <= 0 or t2 <= 0:
-        return None
-    if native_state is not None:
-        ranked = ranked_entry_evidence(native_state,direction,curr,t1)
+    if not strict:
+        t1 = minimum_net_rr_target(direction, curr, unit_loss, MIN_NET_RR)
+        t2 = minimum_net_rr_target(direction, curr, unit_loss, 2.5)
+        if t1 is None or t2 is None or t1 <= 0 or t2 <= 0:
+            return None
+        if native_state is not None:
+            ranked = ranked_entry_evidence(native_state,direction,curr,t1)
     # A bounded ATR alternative is available only under aligned larger
     # direction; neither past range nor ATR is a target-reachability forecast.
     observed_range = max(prices[-60:]) - min(prices[-60:])
     if native_state is not None:
         bars = native_state["minute_bars"][-60:]
         observed_range = max(b["high"] for b in bars) - min(b["low"] for b in bars)
+    if strict:
+        barriers = [b["price"] for b in confirmed_pivot_barriers(native_state["five_bars"], direction, curr)]
+        if setup.get("barrier") is not None:
+            barriers.append(float(setup["barrier"]))
+        targets = structural_targets(direction,curr,barriers,geometry["atr5"],observed_range)
+        if targets is None:
+            LOG.info("STRUCTURE_FIRST_REJECT reason=no_verified_target direction=%s price=%.1f",direction,curr)
+            return None
+        t1,t2 = targets
+        ratio = net_pnl_per_btc(direction,curr,t1,exit_kind="take_profit") / unit_loss
+        tier = rr_tier(ratio)
+        LOG.info("STRUCTURE_FIRST_CANDIDATE %s",json.dumps(dict(direction=direction,entry=curr,
+                 stop=stop,target1=t1,target2=t2,rr1=ratio,tier=tier,policy=STRUCTURAL_TARGET_POLICY),sort_keys=True))
+        if tier not in ("flexible","standard"):
+            return None
+        ranked = ranked_entry_evidence(native_state,direction,curr,t1)
+        if not ranked["ready"]:
+            return None
     if abs(t1 - curr) > 1.5 * observed_range and not (ranked and ranked['atr_target_exception']):
         LOG.info("PLAN REJECT reason=target_outside_observed_range strategy=%s direction=%s price=%.1f target1=%.1f observed_range=%.1f",
                  strategy, direction, curr, t1, observed_range)
@@ -470,6 +501,10 @@ def calculate_plan(prices, direction, setup=None, native_state=None):
     native_target_room = None
     if native_state is not None:
         native_target_room = observed_target_room(native_state['five_bars'], direction, curr, t1)
+        if strict and native_target_room['target_room'] != 'clear':
+            LOG.info("STRUCTURE_FIRST_REJECT reason=unverified_target_room direction=%s price=%.1f room=%s",
+                     direction,curr,native_target_room['target_room'])
+            return None
         if (native_target_room['target_room'] == 'conflict'
                 and not ranked['may_override_single_pivots']):
             # Follow rejected plans without changing the original hard veto.
@@ -530,6 +565,8 @@ def calculate_plan(prices, direction, setup=None, native_state=None):
             stop * (1 - direction * STOP_SLIPPAGE) * TAKER_FEE),
         "maker_potential_savings": qty * (effective_entry + t1) * (TAKER_FEE - MAKER_FEE),
         "runner_enabled": bool(native_state is not None and RUNNER_ENABLED),
+        "structural_target_policy": STRUCTURAL_TARGET_POLICY if strict else None,
+        "rr_tier": rr_tier(net_gain1 / net_loss) if strict else None,
         "native_entry_geometry": geometry,
         "native_target_room": native_target_room,
         "entry_decision_priority": ranked,
@@ -617,7 +654,8 @@ def classify(prices, observations=None, diagnostics=None, native_state=None):
     # Independent route: a continuation may share the trend_retest planner
     # with pullback, yet has different 1m evidence and anchor. Do not collapse
     # either source before applying the same original risk/context screens.
-    if fast_resumption.get("status") == "candidate":
+    if (fast_resumption.get("status") == "candidate" or
+            (structure_first_active() and fast_resumption.get("status") == "early_reclaim")):
         candidate = dict(fast_resumption["setup"], entry_route="continuation",
                          higher_timeframe_conflict=fast_resumption.get(
                              "higher_timeframe_conflict", False))
@@ -792,7 +830,7 @@ def confirm_watch(prices, watch, age_seconds, observations=None, diagnostics=Non
         if diagnostics is not None:
             diagnostics["reason"] = reason
 
-    if watch is None or age_seconds < 30 or age_seconds > ENTRY_CONFIRM_MAX_AGE_SECONDS:
+    if watch is None or age_seconds < confirmation_age(structure_first_active(), watch) or age_seconds > ENTRY_CONFIRM_MAX_AGE_SECONDS:
         mark("invalid_watch_age")
         return None
     if len(prices) < MIN_SAMPLES:
@@ -1380,7 +1418,8 @@ def run():
             # Newly completed native bars must not wait for the unrelated price
             # sample timer. Never promote a forming candle or append a quote.
             sample_due = now - last_sample >= POLL
-            confirm_due = watch is not None and now - watch["time"] >= 30
+            confirm_due = watch is not None and now - watch["time"] >= confirmation_age(
+                structure_first_active(), watch["plan"])
             new_setup_bar = native_key is not None and native_key != last_setup_key
             setup_due = sample_due or (watch is None and new_setup_bar)
             crossing = None
@@ -1505,6 +1544,18 @@ def run():
                                     LOG.warning("MANUAL POSITION NEUTRAL STALL REVIEW SENT side=%s",side_text)
                                 else:
                                     LOG.error("MANUAL POSITION NEUTRAL STALL REVIEW SEND FAILED")
+            if structure_first_active() and native_key is not None and new_setup_bar and watch is not None:
+                # Independent read-only screening during the active watch. A
+                # prior candidate must not conceal other early opportunities.
+                audit_diagnostics = {}
+                audit_plan = review_setup(native_state["prices"],native_state,audit_diagnostics)
+                LOG.info("STRUCTURE_FIRST_PARALLEL_WATCH %s",json.dumps(dict(
+                    bar=native_key[0],reason=audit_diagnostics.get("reason"),
+                    candidates=audit_diagnostics.get("candidates",[]),
+                    fast_resumption=audit_diagnostics.get("fast_resumption",{}),
+                    plan_price=audit_plan["price"] if audit_plan else None,
+                    approval=False),sort_keys=True))
+                last_setup_key = native_key
             if sample_due or confirm_due or setup_due:
                 # Preserve minute-indexed strategy timing with native 1m closes.
                 # The live quote is used separately for entry/confirmation prices.
@@ -1551,6 +1602,16 @@ def run():
                                 plan, watch["plan"], native_state, stopped_retry=retry)
                             LOG.info("CAPTURE_ENTRY_RISK_GUARD allowed=%s reason=%s evidence=%s",
                                      guard_ok, guard_reason, json.dumps(guard_evidence, sort_keys=True))
+                            if guard_ok and structure_first_active():
+                                revision_evidence = dict(
+                                    target_room=guard_evidence.get("target_room"),
+                                    extension_atr=plan["entry_decision_priority"].get("extension_atr"),
+                                    dominant_intact=guard_evidence.get("dominant_intact"),
+                                    fresh_completed_minute=guard_evidence.get("fresh_completed_minute"),
+                                    strategy=plan["strategy"],rr1=plan["rr1"])
+                                guard_ok, guard_reason = incident_guard(revision_evidence)
+                                LOG.info("STRUCTURE_FIRST_FINAL_GATE allowed=%s reason=%s evidence=%s",
+                                         guard_ok,guard_reason,json.dumps(revision_evidence,sort_keys=True))
                             if not guard_ok:
                                 confirm_diag["reason"] = guard_reason
                                 plan = None
