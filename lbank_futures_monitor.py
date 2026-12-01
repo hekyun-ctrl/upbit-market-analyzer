@@ -403,7 +403,7 @@ def trend_retest_momentum_gate(prices, direction):
     return True, "retest_momentum_confirmed", momentum5, momentum15
 
 
-def calculate_plan(prices, direction, setup=None, native_state=None):
+def calculate_plan(prices, direction, setup=None, native_state=None, *, record_barrier_audit=True):
     """Cost-aware hypothetical levels with optional structure-anchored stop."""
     setup = setup or {"strategy": "breakout"}
     strategy = setup.get("strategy", "breakout")
@@ -508,7 +508,7 @@ def calculate_plan(prices, direction, setup=None, native_state=None):
         if (native_target_room['target_room'] == 'conflict'
                 and not ranked['may_override_single_pivots']):
             # Follow rejected plans without changing the original hard veto.
-            if ENTRY_REFINEMENT_MODE == 'capture':
+            if record_barrier_audit and ENTRY_REFINEMENT_MODE == 'capture':
                 try:
                     audit = BARRIER_AUDIT.record(
                         native_state, direction, strategy, curr, stop, t1,
@@ -677,6 +677,8 @@ def classify(prices, observations=None, diagnostics=None, native_state=None):
                           "reason": detail.get("reason", "unknown"),
                           "higher_timeframe_conflict": bool(
                               setup.get("higher_timeframe_conflict", False))})
+        if detail.get("rsi_veto_counterfactual") is not None:
+            decisions[-1]["rsi_veto_counterfactual"] = detail["rsi_veto_counterfactual"]
         if plan is not None:
             if ENTRY_REFINEMENT_MODE == 'capture':
                 plan["entry_route"] = route
@@ -706,6 +708,36 @@ def classify(prices, observations=None, diagnostics=None, native_state=None):
             priority.index(p["entry_route"]) if p.get("entry_route") in priority
             else len(priority)))
     return qualified[0] if qualified and not conflict else None
+
+
+def rsi_rejection_shadow(prices, direction, setup, native_state, reason, stage):
+    """Read-only counterfactual: evaluate cost/target after RSI veto, never approve."""
+    if (ENTRY_REFINEMENT_MODE != "capture" or native_state is None
+            or reason != "5m_rsi_direction_mismatch_or_flat"):
+        return None
+    try:
+        evidence = {
+            "policy": "rsi_veto_counterfactual_v1",
+            "stage": stage, "direction": direction,
+            "strategy": (setup or {}).get("strategy", "breakout"),
+            "bar": native_state["minute_bars"][-1]["start"],
+            "bar5": native_state["last5_start"],
+            "quote": native_state["quote"], "approval": False,
+            "live_gate_unchanged": True, "outcome_verified": False,
+            "rsi_values": native_state["rsi5"]["rsi"][-2:],
+        }
+        shadow = calculate_plan(prices, direction, setup=setup,
+                                native_state=native_state, record_barrier_audit=False)
+        evidence["risk_plan_available"] = shadow is not None
+        if shadow is not None:
+            evidence["risk_plan"] = {k: shadow[k] for k in
+                                     ("price", "stop", "target1", "target2", "rr1", "rr2")}
+        LOG.info("RSI_VETO_COUNTERFACTUAL %s", json.dumps(evidence, sort_keys=True))
+        return evidence
+    except Exception as exc:
+        LOG.warning("RSI_VETO_COUNTERFACTUAL_FAILED error=%s live_gate_unchanged=true",
+                    type(exc).__name__)
+        return None
 
 
 def assess_candidate(prices, direction, setup, observations=None, diagnostics=None, native_state=None):
@@ -754,6 +786,9 @@ def assess_candidate(prices, direction, setup, observations=None, diagnostics=No
             LOG.info("5m RSI watch direction BLOCKED side=%s reason=%s rsi=%s",
                      "LONG" if direction == 1 else "SHORT", reason, sampled_rsi5)
             mark("rsi_direction")
+            shadow = rsi_rejection_shadow(prices, direction, setup, native_state, reason, "watch")
+            if diagnostics is not None and shadow is not None:
+                diagnostics["rsi_veto_counterfactual"] = shadow
             return None
     else:
         sampled_rsi5 = None
@@ -907,6 +942,9 @@ def confirm_watch(prices, watch, age_seconds, observations=None, diagnostics=Non
             LOG.info("5m RSI confirm direction BLOCKED side=%s reason=%s rsi=%s",
                      "LONG" if direction == 1 else "SHORT", reason, sampled_rsi5)
             mark("rsi_direction")
+            shadow = rsi_rejection_shadow(prices, direction, watch, native_state, reason, "confirm")
+            if diagnostics is not None and shadow is not None:
+                diagnostics["rsi_veto_counterfactual"] = shadow
             return None
     else:
         sampled_rsi5 = None
