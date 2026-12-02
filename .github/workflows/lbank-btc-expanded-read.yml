@@ -1,0 +1,54 @@
+name: Read public BTCUSDT market data
+on:
+  push:
+    branches: [market-read-verification]
+    paths: ['.github/workflows/lbank-btc-expanded-read.yml','btc-expanded-read-request.txt']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  market-read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Query official public APIs (no credentials)
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request, concurrent.futures
+          def fetch(url, payload=None):
+              data=json.dumps(payload).encode() if payload is not None else None
+              req=urllib.request.Request(url,data=data,headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0','ex-timestamp':str(time.time_ns()),'ex-nonce':__import__('uuid').uuid4().hex})
+              with urllib.request.urlopen(req,timeout=10) as r:
+                  return json.loads(r.read(2000000))
+          def query(tf):
+              for source,url,payload in [
+                  ('lbank_mark','https://openapi.lbank.com/api/v3/market/kline',dict(category='linear',symbol='BTCUSDT',interval=tf,limit=500,type='mark')),
+                  ('okx_trade','https://www.okx.com/api/v5/market/candles?instId=BTC-USDT-SWAP&bar='+{'1m':'1m','5m':'5m','15m':'15m','1h':'1H','4h':'4H'}[tf]+'&limit=300',None),
+                  ('gate_trade','https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=BTC_USDT&interval='+tf+'&limit=300',None)]:
+                  try:
+                      result=fetch(url,payload)
+                      print('BTC_READ '+json.dumps(dict(source=source,interval=tf,epoch=int(time.time()),data=result),separators=(',',':')),flush=True)
+                  except Exception as e:
+                      print('BTC_ERROR '+source+' '+tf+' '+str(e),flush=True)
+          def quote():
+              for source,url,payload in [
+                 ('lbank_trades','https://openapi.lbank.com/api/v3/market/trades',dict(category='linear',symbol='BTCUSDT',limit=100)),
+                 ('lbank_oi','https://openapi.lbank.com/api/v3/market/openInterest',dict(category='linear',symbol='BTCUSDT',interval='5m',limit=12)),
+                 ('lbank_book','https://openapi.lbank.com/api/v3/market/orderbook',dict(category='linear',symbol='BTCUSDT',limit=20)),
+                 ('lbank_legacy','https://lbkperp.lbank.com/cfd/openApi/v1/pub/marketData?productGroup=SwapU',None)]:
+                  try:
+                      data=fetch(url,payload)
+                      if source=='lbank_legacy':
+                          def walk(x):
+                              if isinstance(x,dict):
+                                  if any(isinstance(v,str) and v.upper()=='BTCUSDT' for v in x.values()): yield x
+                                  for v in x.values(): yield from walk(v)
+                              elif isinstance(x,list):
+                                  for v in x: yield from walk(v)
+                          data=list(walk(data))
+                      print('BTC_READ '+json.dumps(dict(source=source,epoch=int(time.time()),data=data),separators=(',',':')),flush=True)
+                  except Exception as e: print('BTC_ERROR '+source+' '+str(e),flush=True)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+              list(ex.map(query,('1m','5m','15m','1h','4h')))
+              ex.submit(quote).result()
+          PY
