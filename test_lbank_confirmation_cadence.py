@@ -81,8 +81,13 @@ def run_clock(*,missing_at=None,journal_fails_at=None,reject_at=None,
         return book
     with ExitStack() as stack:
         for name,value in dict(POLL=60,RISK_POLL=15,STARTUP_TEST_ENABLED=False).items():stack.enter_context(patch.object(monitor,name,value))
-        if price_gap_stage or crossing:
-            stack.enter_context(patch.object(monitor,'ENTRY_REFINEMENT_MODE','capture'))
+        # Explicit modes keep production environment and background writers out of the fixture.
+        stack.enter_context(patch.object(monitor, 'ENTRY_REFINEMENT_MODE',
+                                         'capture' if price_gap_stage or crossing else 'legacy'))
+        stack.enter_context(patch.dict(monitor.os.environ, {
+            'LBANK_ZB_ENGINE_ENABLED': 'false', 'LBANK_ZB_RUNTIME_ENABLED': 'false',
+            'LBANK_PAPER_NOTIFICATIONS_ENABLED': 'false',
+        }))
         if crossing:
             stack.enter_context(patch.object(monitor,'rank_entry_routes',return_value=dict(
                 ready=True,regime='impulse',direction=1,momentum_pct={'1m_3close':.1},
