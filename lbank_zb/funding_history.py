@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
@@ -25,7 +26,7 @@ def fetch_history(start, end, opener=None, clock=time.time):
         payload = {'symbol':'BTCUSDT','startTimeMs':start*1000,'endTimeMs':end*1000,
                    'pageIndex':page,'size':100}
         req = urllib.request.Request(URL, data=json.dumps(payload).encode(),
-            headers={'Content-Type':'application/json','Accept':'application/json',
+            headers={'Content-Type':'application/json','Accept':'application/json','User-Agent':'ZB-market-data/1.0',
                      'ex-timestamp':str(int(clock()*1000000000))}, method='POST')
         with opener(req, timeout=10) as response:
             raw = response.read(1000001)
@@ -98,5 +99,10 @@ class FundingHistoryThread(threading.Thread):
                 LOG.info('ZB_FUNDING_HISTORY_STATUS %s',json.dumps(result,sort_keys=True))
             except Exception as exc:
                 self.latest={**self.latest,'status':'FETCH_FAILED','last_error':type(exc).__name__}
-                LOG.warning('ZB_FUNDING_HISTORY_FAILED type=%s verified_funding_pnl=false',type(exc).__name__)
+                if isinstance(exc, urllib.error.HTTPError):
+                    self.latest['http_status'] = exc.code
+                    self.latest['retry_after'] = exc.headers.get('Retry-After')
+                    exc.close()
+                LOG.warning('ZB_FUNDING_HISTORY_FAILED type=%s http_status=%s verified_funding_pnl=false',
+                            type(exc).__name__, getattr(exc, 'code', None))
             time.sleep(1800 if self.latest['status']!='FETCH_FAILED' else 300)
