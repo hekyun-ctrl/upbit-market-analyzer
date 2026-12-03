@@ -1,5 +1,5 @@
 import unittest
-from lbank_minute_observer import analyse, indicators, plan, net, format_notice, ema
+from lbank_minute_observer import analyse, indicators, plan, net, format_notice, ema, CandidateEventGate, format_event
 
 
 def fixture(period,n,at=1800000000,drift=1):
@@ -94,6 +94,59 @@ class MinuteObserverTests(unittest.TestCase):
             self.assertGreater(d*(p["target2"]-p["target1"]),0)
             self.assertGreater(d*(p["entry"]-p["stop"]),0)
             self.assertFalse(p["formal_entry"])
+
+
+
+class CandidateEventGateTests(unittest.TestCase):
+    def report(self,minute,plans=(),ready=True):
+        return {"at":1800000000+minute*60,"quote":59000,"ready":ready,
+                "priority":["B","A","C","D"],"plans":list(plans),"missing":[]}
+
+    def candidate(self,d=1,name=None):
+        return {"type":name or ("C" if d==1 else "B"),"direction":d,"watch":59000,
+                "triggered":True,"status":"candidate_observation","entry":59000,
+                "stop":59000-d*100,"target1":59000+d*650,"target2":None,
+                "protection_watch":59000+d*120,"net_rr":3.1,"formal_entry":False}
+
+    def test_blocked_and_priority_changes_never_notify(self):
+        g=CandidateEventGate()
+        for i in range(20):
+            p=self.candidate(1 if i%2 else -1)
+            p.update(status="insufficient_room_or_risk",net_rr=-.42)
+            self.assertEqual(g.evaluate(self.report(i,[p])),[])
+        self.assertIsNone(g.active_direction)
+
+    def test_same_direction_duplicate_suppressed_and_opposite_immediate(self):
+        g=CandidateEventGate()
+        self.assertEqual(len(g.evaluate(self.report(0,[self.candidate()]))),1)
+        self.assertEqual(g.evaluate(self.report(1,[self.candidate()])),[])
+        self.assertEqual(len(g.evaluate(self.report(2,[self.candidate(-1)]))),1)
+        self.assertEqual(g.evaluate(self.report(3,[self.candidate(-1,"A")])),[])
+
+    def test_same_side_rearmed_only_after_three_consecutive_fresh_clear_minutes(self):
+        g=CandidateEventGate();g.evaluate(self.report(0,[self.candidate()]))
+        for i in (1,2): self.assertEqual(g.evaluate(self.report(i)),[])
+        self.assertEqual(g.evaluate(self.report(5)),[])
+        self.assertEqual(g.evaluate(self.report(6,[self.candidate()])),[])
+        for i in (7,8,9): self.assertEqual(g.evaluate(self.report(i)),[])
+        self.assertEqual(len(g.evaluate(self.report(10,[self.candidate()]))),1)
+
+    def test_invalid_geometry_conflicts_and_duplicate_minute(self):
+        g=CandidateEventGate()
+        p=self.candidate();p["target1"]=58990
+        self.assertEqual(g.evaluate(self.report(0,[p])),[])
+        self.assertEqual(g.evaluate(self.report(1,[self.candidate(),self.candidate(-1)])),[])
+        self.assertEqual(len(g.evaluate(self.report(2,[self.candidate()]))),1)
+        self.assertEqual(g.evaluate(self.report(2,[self.candidate(-1)])),[])
+
+    def test_event_format_omits_blocked_routes(self):
+        p=self.candidate()
+        blocked=self.candidate(-1);blocked["status"]="insufficient_room_or_risk"
+        notice=format_event(self.report(0,[p,blocked]),[p])
+        self.assertIn("신규 유효 후보",notice)
+        self.assertIn("C 롱 관찰",notice)
+        self.assertNotIn("B 숏 관찰",notice)
+        self.assertIn("순R 3.10",notice)
 
 
 if __name__=="__main__":
