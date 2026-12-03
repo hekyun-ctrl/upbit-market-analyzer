@@ -29,10 +29,6 @@ def ema(values, n):
     return a
 
 
-def series_ema(values, n):
-    return [ema(values[:i], n) for i in range(n, len(values)+1)]
-
-
 def atr(rows, n=14):
     if len(rows) <= n:
         return None
@@ -172,6 +168,27 @@ def analyse(snap,quote,market,book,at):
            plan("B",-1,low,quote,one,five,down,noise),
            plan("C",1,high,quote,one,five,up,noise),
            plan("D",rd,fl if rd==1 else fh,quote,one,five,rtrigger,noise)]
+    # Cross-check rather than requiring every lagging indicator to agree.
+    # These scores are explanatory, not calibrated probabilities.
+    scores={}
+    for name,f in frames.items():
+        if not f.get("count"): continue
+        close=f["close"]; e=f["ema"]; rs=f["rsi"]; mac=f["macd"]
+        votes={}
+        if f["ema_direction"] is not None: votes["ema"]=f["ema_direction"]
+        if rs["9"] is not None: votes["rsi9"]=1 if rs["9"]>55 else -1 if rs["9"]<45 else 0
+        if mac is not None: votes["macd"]=1 if mac["hist"]>0 else -1 if mac["hist"]<0 else 0
+        if f["vwap20"] is not None: votes["vwap20"]=1 if close>f["vwap20"] else -1 if close<f["vwap20"] else 0
+        if f["bb"] is not None: votes["bb_mid"]=1 if close>f["bb"][1] else -1 if close<f["bb"][1] else 0
+        if f["divergence"] in ("bullish","bearish"): votes["divergence"]=1 if f["divergence"]=="bullish" else -1
+        scores[name]={"votes":votes,"score":sum(votes.values()) if votes else None}
+    result["crosscheck"]=scores
+    fast=sum((scores.get(k,{}).get("score") or 0)*w for k,w in (("1m",2),("5m",2),("15m",1)))
+    if book is not None: fast+=1 if book["depth_imbalance5"]>.25 else -1 if book["depth_imbalance5"]<-.25 else 0
+    if not up and not down and abs(fast)<=2 and ranged:
+        result["priority"]=["D","C","A","B"] if fast>=0 else ["D","B","A","C"]
+    elif fast<0 and not up: result["priority"]=["B","A","D","C"]
+    elif fast>0 and not down: result["priority"]=["C","D","A","B"]
     result["plans"]=sorted(plans,key=lambda p:result["priority"].index(p["type"]))
     # A/D can remain observation levels without a confirmed reversal or range.
     result.update(ready=True,reason="observation_only",regime="bearish" if d5==-1 else "bullish" if d5==1 else "neutral")
@@ -184,8 +201,10 @@ def format_notice(r):
            f'최근 체결가 {r["quote"]:,.1f} | 우선순위 '+"/".join(r["priority"])]
     for p in r["plans"]:
         lines.append(f'{p["type"]} {"롱" if p["direction"]==1 else "숏"} 관찰 {p["watch"]:,.1f} / {p["status"]}')
-        if p["status"]=="candidate_observation":
-            lines.append(f'  모형 진입 {p["entry"]:,.1f} 손절 {p["stop"]:,.1f} 목표 {p["target1"]:,.1f} 순R {p["net_rr"]:.2f}')
+        if p["target1"] is not None and p["net_rr"] is not None:
+            lines.append(f'  가정 진입 {p["entry"]:,.1f} 손절 {p["stop"]:,.1f} 목표 {p["target1"]:,.1f} 순R {p["net_rr"]:.2f}')
+    if r.get("crosscheck"):
+        lines.append("지표 합산(가설): "+"/".join(f'{k}:{v["score"]}' for k,v in r["crosscheck"].items() if v["score"] is not None))
     lines.append("관찰 전용 · 자동주문 없음 · 미검증 비용/체결 · 정식 신호 잠금 유지")
     if r["missing"]: lines.append("미확인: "+", ".join(r["missing"]))
     return "\n".join(lines)
@@ -201,6 +220,7 @@ class Observer:
         self.last_sent=0
 
     def poll(self,now):
+        if int(now)//60*60==self.last_minute: return False
         snap=snapshot(self.path,list(PERIODS),now=now)
         one=snap["intervals"]["1m"]
         if one["status"]!="fresh": return False
