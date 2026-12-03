@@ -2019,4 +2019,9 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     from lbank_market_read import start_market_reader
     start_market_reader()
+    try:
+        from lbank_minute_observer import start_minute_observer
+        start_minute_observer()
+    except Exception as exc:
+        LOG.warning("MINUTE_OBSERVER_START_FAILED type=%s existing_monitor_unchanged=true", type(exc).__name__)
     run()
