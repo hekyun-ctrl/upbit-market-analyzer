@@ -22,9 +22,9 @@ jobs:
                   return json.loads(r.read(2000000))
           def query(tf):
               for source,url,payload in [
-                  ('lbank_mark','https://openapi.lbank.com/api/v3/market/kline',dict(category='linear',symbol='ETHUSDT',interval=tf,limit=120,type='mark')),
-                  ('okx_trade','https://www.okx.com/api/v5/market/candles?instId=ETH-USDT-SWAP&bar='+{'1m':'1m','5m':'5m','15m':'15m','1h':'1H','4h':'4H'}[tf]+'&limit=120',None),
-                  ('gate_trade','https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=ETH_USDT&interval='+tf+'&limit=120',None)]:
+                  ('lbank_mark','https://openapi.lbank.com/api/v3/market/kline',dict(category='linear',symbol='ETHUSDT',interval=tf,limit=650,type='mark')),
+                  ('okx_trade','https://www.okx.com/api/v5/market/candles?instId=ETH-USDT-SWAP&bar='+{'1m':'1m','5m':'5m','15m':'15m','1h':'1H','4h':'4H'}[tf]+'&limit=300',None),
+                  ('gate_trade','https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=ETH_USDT&interval='+tf+'&limit=300',None)]:
                   try:
                       result=fetch(url,payload)
                       print('ETH_READ '+json.dumps(dict(source=source,interval=tf,epoch=int(time.time()),data=result),separators=(',',':')),flush=True)
@@ -32,7 +32,9 @@ jobs:
                       print('ETH_ERROR '+source+' '+tf+' '+str(e),flush=True)
           def quote():
               for source,url,payload in [
-                 ('lbank_trades','https://openapi.lbank.com/api/v3/market/trades',dict(category='linear',symbol='ETHUSDT',limit=10)),
+                 ('lbank_trades','https://openapi.lbank.com/api/v3/market/trades',dict(category='linear',symbol='ETHUSDT',limit=100)),
+                 ('lbank_ticker','https://openapi.lbank.com/api/v3/market/tickers',dict(category='linear',symbols=['ETHUSDT'])),
+                 ('lbank_depth','https://openapi.lbank.com/api/v3/market/depth',dict(category='linear',symbol='ETHUSDT',depth=50)),
                  ('lbank_legacy','https://lbkperp.lbank.com/cfd/openApi/v1/pub/marketData?productGroup=SwapU',None)]:
                   try:
                       data=fetch(url,payload)
