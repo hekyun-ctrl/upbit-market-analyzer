@@ -15,7 +15,7 @@ from lbank_telegram_transport import TelegramTransport
 from lbank_zb.public import PublicClient
 
 LOG = logging.getLogger("lbank_minute_observer")
-POLICY = "minute_observer_v3_event_only"
+POLICY = "minute_observer_v4_trend_events"
 FEE, SLIP, FUNDING = .0006, .0002, .0001
 KST = timezone(timedelta(hours=9))
 
@@ -311,6 +311,70 @@ def format_event(report, candidates):
         "[LBank BTCUSDT | 신규 유효 후보 · 진입 미확정]",1)
 
 
+class TrendEventGate:
+    """Independent informational momentum events; no entry/risk permission.
+
+    Replay hypothesis: directional closed-minute displacement must exceed both
+    absolute-percent and ATR thresholds, with current quote still confirming.
+    Only a change of significant direction emits; ordinary waits never emit.
+    """
+    def __init__(self):
+        self.history=[]
+        self.direction=0
+
+    def evaluate(self, report):
+        f=report.get("frames",{}).get("1m",{})
+        if not report.get("ready") or f.get("status")!="fresh":
+            self.history=[]
+            return None
+        try:
+            t=int(f["last_close_epoch"]); close=float(f["close"])
+            atr=float(f["atr14"]); quote=float(report["quote"])
+            if not all(math.isfinite(x) and x>0 for x in (close,atr,quote)):
+                return None
+        except (KeyError,TypeError,ValueError,OverflowError):
+            return None
+        if self.history and t<=self.history[-1][0]:
+            return None
+        if self.history and t!=self.history[-1][0]+60:
+            self.history=[]
+        self.history.append((t,close))
+        self.history=self.history[-11:]
+        for n,pct,multiple,minimum in ((3,.003,1.5,2),(10,.0065,2.5,6)):
+            if len(self.history)<=n:
+                continue
+            closes=[x[1] for x in self.history[-n-1:]]
+            delta=closes[-1]-closes[0]
+            d=1 if delta>0 else -1 if delta<0 else 0
+            if not d:
+                continue
+            directional=sum(d*(b-a)>0 for a,b in zip(closes,closes[1:]))
+            if (abs(delta)<max(closes[0]*pct,atr*multiple)
+                    or directional<minimum or d*(quote-closes[0])<abs(delta)*.7):
+                continue
+            if d==self.direction:
+                return None
+            self.direction=d
+            return {"direction":d,"minutes":n,"from":closes[0],"close":close,
+                    "delta":delta,"pct":100*delta/closes[0],"atr":atr}
+        return None
+
+
+def format_trend_event(report,event):
+    at=datetime.fromtimestamp(report["at"],KST).strftime("%m-%d %H:%M:%S")
+    d=event["direction"]
+    trend=report.get("regime")
+    kind=("급반등" if trend=="bearish" else "상승 가속") if d==1 else ("급락 전환" if trend=="bullish" else "하락 가속")
+    lines=["[LBank BTCUSDT | 주요 추세 변화 · 진입 신호 아님]",at+" KST",
+           f'{kind} 포착 | 최근 체결가 {report["quote"]:,.1f}',
+           f'{event["minutes"]}분 완료봉 변화 {event["delta"]:+,.1f} USDT ({event["pct"]:+.2f}%)']
+    p=next((p for p in report.get("plans",[]) if p["type"]==("C" if d==1 else "B")),None)
+    if p:
+        lines.append(f'{p["type"]}형 참고 관찰선 {p["watch"]:,.1f} (진입가 아님)')
+    lines.append("정식 진입 미확정 · 순손익비·손절·목표 별도 검증 필요 · 자동주문 없음")
+    return "\n".join(lines)
+
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
@@ -318,6 +382,7 @@ class Observer:
         self.sender=sender or TelegramTransport().send
         self.last_minute=None
         self.events=CandidateEventGate()
+        self.trends=TrendEventGate()
 
     def poll(self,now):
         if int(now)//60*60==self.last_minute: return False
@@ -346,10 +411,15 @@ class Observer:
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
         candidates=self.events.evaluate(report)
+        trend_event=self.trends.evaluate(report)
         if candidates and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
             ack=self.sender(format_event(report,candidates))
             LOG.info("MINUTE_OBSERVER_NOTIFICATION event=new_qualified_directional_episode routes=%s direction=%s acknowledged=%s formal_entry=false",
                      ",".join(p["type"] for p in candidates),candidates[0]["direction"],bool(ack))
+        elif trend_event and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
+            ack=self.sender(format_trend_event(report,trend_event))
+            LOG.info("MINUTE_OBSERVER_TREND_NOTIFICATION event=significant_direction_change direction=%s minutes=%s delta=%.1f acknowledged=%s formal_entry=false",
+                     trend_event["direction"],trend_event["minutes"],trend_event["delta"],bool(ack))
         return True
 
     def run(self):
