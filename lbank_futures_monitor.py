@@ -53,7 +53,7 @@ from lbank_market_context import MarketContextThread, annotate as annotate_marke
 from lbank_public_techniques import TechniqueStudy, annotate as annotate_public_techniques
 from lbank_entry_timing import (completed_key, setup_evidence, confirmation_evidence,
                                POLICY as ENTRY_TIMING_POLICY)
-from lbank_entry_reassessment import QuoteDeviation, crossed_completed_level
+from lbank_entry_reassessment import QuoteDeviation, completed_breakout_watch, crossed_completed_level
 from lbank_entry_replay_audit import audit_recent as audit_recent_entry
 from lbank_paper_notifications import PaperNotificationThread
 from lbank_breakout_freshness import (evidence as breakout_evidence,
@@ -1849,6 +1849,19 @@ def run():
                             priority_basis=trend_route_shadow.get("priority_basis"),
                             approval=False,
                             entry_permission="unchanged")
+                        breakout_watch = completed_breakout_watch(native_state, trend_route_shadow)
+                        if breakout_watch is not None:
+                            direction = breakout_watch["direction"]
+                            level = breakout_watch["level"]
+                            quote = native_state["quote"]
+                            rejection["continuation_watch"] = dict(
+                                breakout_watch,
+                                family="C" if direction == 1 else "B",
+                                observed_at=now,
+                                quote=quote,
+                                quote_beyond_level=direction * (quote - level) > 0,
+                                approval=False,
+                            )
                     if crossing is not None:
                         reviewed_crossings.add(crossing_key)
                     proposal = review_setup(prices, native_state, rejection, crossing)

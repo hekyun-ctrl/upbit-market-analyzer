@@ -2,10 +2,30 @@ import unittest
 from unittest.mock import patch
 
 import lbank_futures_monitor as monitor
-from lbank_entry_reassessment import QuoteDeviation, crossed_completed_level
+from lbank_entry_reassessment import QuoteDeviation, completed_breakout_watch, crossed_completed_level
 
 
 class EntryReassessmentTests(unittest.TestCase):
+    def test_watch_precedes_both_breakdown_and_continuation_crossings(self):
+        # A newly completed wick extends the reference before any quote crosses it.
+        state = dict(quote=54863.4,
+                     five_bars=[dict(start=0, high=55079.1, low=54800.0)],
+                     minute_bars=[dict(start=300, high=55100.0, low=54777.0)])
+        for direction, field, reference, level, crossed_quote in (
+                (-1, "low", 54800.0, 54777.0, 54617.7),
+                (1, "high", 55079.1, 55100.0, 55112.0)):
+            with self.subTest(direction=direction):
+                state["quote"] = 54863.4
+                route = dict(ready=True, regime="impulse", direction=direction,
+                             momentum_pct={"1m_3close": direction * .2},
+                             shallow_pullback_continuation={"detected": True})
+                route[f"reference_{field}_6x5m"] = reference
+                watch = completed_breakout_watch(state, route)
+                self.assertEqual(watch, dict(strategy="breakout", direction=direction, level=level))
+                self.assertIsNone(crossed_completed_level(state, route, 54863.4))
+                state["quote"] = crossed_quote
+                self.assertEqual(crossed_completed_level(state, route, 54863.4), watch)
+
     def test_november_22_crossing_uses_only_recorded_close_and_quotes(self):
         # 18:50 KST sealed 5m candle and its last 1m close. No later candle
         # prices, inferred minute highs, or eventual trade outcomes are inputs.
