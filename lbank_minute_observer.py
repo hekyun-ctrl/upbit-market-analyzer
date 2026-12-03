@@ -15,7 +15,7 @@ from lbank_telegram_transport import TelegramTransport
 from lbank_zb.public import PublicClient
 
 LOG = logging.getLogger("lbank_minute_observer")
-POLICY = "minute_observer_v2"
+POLICY = "minute_observer_v3_event_only"
 FEE, SLIP, FUNDING = .0006, .0002, .0001
 KST = timezone(timedelta(hours=9))
 
@@ -250,14 +250,74 @@ def format_notice(r):
     return "\n".join(lines)
 
 
+class CandidateEventGate:
+    """Only a new, risk-qualified directional episode is a notification event.
+
+    No periodic waiting, score or priority-only messages. No 5-minute throttle
+    for a genuinely new opposite-direction candidate. Re-arm the same side
+    only after three consecutive fresh minutes without qualified candidates.
+    An observation gap is not evidence that an episode ended.
+    """
+    def __init__(self):
+        self.active_direction = None
+        self.clear_minutes = 0
+        self.last_minute = None
+
+    def evaluate(self, report):
+        if not report.get("ready"):
+            return []
+        minute = int(report["at"]) // 60
+        if self.last_minute is not None:
+            if minute <= self.last_minute:
+                return []
+            if minute != self.last_minute + 1:
+                self.clear_minutes = 0
+        self.last_minute = minute
+        valid = []
+        for p in report.get("plans", []):
+            if p.get("status") != "candidate_observation" or not p.get("triggered"):
+                continue
+            try:
+                d=p["direction"]; e=p["entry"]; s=p["stop"]; t=p["target1"]; rr=p["net_rr"]
+                if (d in (-1,1) and all(math.isfinite(v) and v>0 for v in (e,s,t))
+                        and math.isfinite(rr) and rr>=2
+                        and d*(e-s)>0 and d*(t-e)>0):
+                    valid.append(p)
+            except (KeyError,TypeError,ValueError):
+                continue
+        sides={p["direction"] for p in valid}
+        if not sides:
+            self.clear_minutes += 1
+            if self.clear_minutes >= 3:
+                self.active_direction = None
+            return []
+        self.clear_minutes = 0
+        if len(sides)!=1:
+            return []  # conflicting qualified directions are not actionable
+        direction=next(iter(sides))
+        if direction==self.active_direction:
+            return []
+        self.active_direction=direction
+        return valid
+
+
+def format_event(report, candidates):
+    """Publish only the event plans, not all rejected observation routes."""
+    event=dict(report,plans=candidates,
+               priority=[p["type"] for p in candidates],
+               qualified_priority=[p["type"] for p in candidates])
+    return format_notice(event).replace(
+        "[LBank BTCUSDT | 1분 관찰 · 진입 미확정]",
+        "[LBank BTCUSDT | 신규 유효 후보 · 진입 미확정]",1)
+
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
         self.client=client or PublicClient()
         self.sender=sender or TelegramTransport().send
         self.last_minute=None
-        self.last_signature=None
-        self.last_sent=0
+        self.events=CandidateEventGate()
 
     def poll(self,now):
         if int(now)//60*60==self.last_minute: return False
@@ -285,15 +345,11 @@ class Observer:
         report=analyse(snap,q,market,book,at)
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
-        if not report["ready"]: return True
-        # Evaluate every minute; send only on a material change, max 1/5 min.
-        # No formal signal publication and no effect on legacy delivery gates.
-        sig=(report["priority"][0],tuple((p["type"],p["direction"]) for p in report["plans"] if p["triggered"]))
-        if sig!=self.last_signature and at-self.last_sent>=300:
-            self.last_signature=sig; self.last_sent=at
-            if os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
-                ack=self.sender(format_notice(report))
-                LOG.info("MINUTE_OBSERVER_NOTIFICATION acknowledged=%s formal_entry=false",bool(ack))
+        candidates=self.events.evaluate(report)
+        if candidates and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
+            ack=self.sender(format_event(report,candidates))
+            LOG.info("MINUTE_OBSERVER_NOTIFICATION event=new_qualified_directional_episode routes=%s direction=%s acknowledged=%s formal_entry=false",
+                     ",".join(p["type"] for p in candidates),candidates[0]["direction"],bool(ack))
         return True
 
     def run(self):
