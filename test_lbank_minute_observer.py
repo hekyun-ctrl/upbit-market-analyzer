@@ -1,5 +1,5 @@
 import unittest
-from lbank_minute_observer import analyse, indicators, plan, net, format_notice, ema, CandidateEventGate, format_event
+from lbank_minute_observer import analyse, indicators, plan, net, format_notice, ema, CandidateEventGate, format_event, TrendEventGate, format_trend_event
 
 
 def fixture(period,n,at=1800000000,drift=1):
@@ -147,6 +147,34 @@ class CandidateEventGateTests(unittest.TestCase):
         self.assertIn("C 롱 관찰",notice)
         self.assertNotIn("B 숏 관찰",notice)
         self.assertIn("순R 3.10",notice)
+
+
+
+class TrendEventGateTests(unittest.TestCase):
+    def report(self,i,c,atr=60,quote=None):
+        return {"at":1800000000+i*60+5,"ready":True,"quote":c if quote is None else quote,
+                "regime":"bearish","frames":{"1m":{"status":"fresh","last_close_epoch":1800000000+i*60,"close":c,"atr14":atr}},
+                "plans":[{"type":"C","watch":57000},{"type":"B","watch":56800}]}
+    def test_new_direction_notice_even_when_no_qualified_plan(self):
+        gate=TrendEventGate()
+        for i,c in enumerate((59000,58930,58850)):
+            self.assertIsNone(gate.evaluate(self.report(i,c)))
+        ev=gate.evaluate(self.report(3,58770))
+        self.assertEqual(ev["direction"],-1)
+        self.assertIn("진입 신호 아님",format_trend_event(self.report(3,58770),ev))
+        self.assertIsNone(gate.evaluate(self.report(4,58690)))
+        self.assertIsNone(gate.evaluate(self.report(5,58770)))
+        self.assertIsNone(gate.evaluate(self.report(6,58850)))
+        self.assertEqual(gate.evaluate(self.report(7,58930))["direction"],1)
+    def test_gap_and_quote_reversal_do_not_emit(self):
+        gate=TrendEventGate()
+        for i,c in ((0,59000),(1,58900),(3,58700),(4,58600),(5,58500)):
+            self.assertIsNone(gate.evaluate(self.report(i,c)))
+        self.assertIsNone(gate.evaluate(self.report(6,58400,quote=58700)))
+    def test_small_moves_do_not_emit(self):
+        gate=TrendEventGate()
+        for i in range(20):
+            self.assertIsNone(gate.evaluate(self.report(i,59000+i*5)))
 
 
 if __name__=="__main__":
