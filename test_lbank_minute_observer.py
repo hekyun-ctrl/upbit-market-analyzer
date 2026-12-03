@@ -56,5 +56,45 @@ class MinuteObserverTests(unittest.TestCase):
         self.assertLess(r["fib_from_low"]["0.236"],r["fib_from_low"]["0.786"])
 
 
+    def test_wrong_side_buffered_short_and_long_targets_are_not_published(self):
+        for d,entry,barrier in ((-1,59393.8,59391.8),(1,59372.4,59374.4)):
+            one=fixture(60,50)["bars"]
+            # All recent extrema deliberately sit on the same close barrier.
+            five=[[r[0],barrier,barrier,barrier,barrier,1,barrier] for r in one]
+            p=plan("B" if d==-1 else "C",d,entry,entry,one,five,True,100)
+            self.assertEqual(p["status"],"barrier_too_close")
+            self.assertIsNone(p["target1"])
+            self.assertIsNone(p["target2"])
+            self.assertEqual(p["nearest_barrier"],barrier)
+
+    def test_nearby_unprofitable_target_is_not_displayed(self):
+        e=59000
+        rows=[[r[0],e+20,e+20,e+20,e+20,1,e+20] for r in fixture(60,50)["bars"]]
+        p=plan("C",1,e,e,rows,rows,True,100)
+        self.assertEqual(p["status"],"insufficient_room_or_risk")
+        self.assertLess(p["net_rr"],0)
+        self.assertIsNone(p["target1"])
+        r={"at":1800000000,"quote":e,"priority":["C"],"qualified_priority":[],
+           "plans":[p],"missing":[]}
+        notice=format_notice(r)
+        self.assertIn("없음 · 진입 보류",notice)
+        self.assertNotIn("가정 진입",notice)
+        self.assertIn("순손익비/위험 기준 미충족",notice)
+
+    def test_qualified_geometry_has_ordered_profit_targets(self):
+        e=59000
+        one=[[r[0],e,e+10,e-10,e,1,e] for r in fixture(60,50)["bars"]]
+        for d in (1,-1):
+            five=[[r[0],e+d*650,e+d*650,e+d*650,e+d*650,1,e+d*650] for r in one]
+            five[-1]=[one[-1][0],e+d*800,e+d*800,e+d*800,e+d*800,1,e+d*800]
+            p=plan("C" if d==1 else "B",d,e,e,one,five,True,100)
+            self.assertEqual(p["status"],"candidate_observation")
+            self.assertGreaterEqual(p["net_rr"],2)
+            self.assertGreater(d*(p["target1"]-p["entry"]),0)
+            self.assertGreater(d*(p["target2"]-p["target1"]),0)
+            self.assertGreater(d*(p["entry"]-p["stop"]),0)
+            self.assertFalse(p["formal_entry"])
+
+
 if __name__=="__main__":
     unittest.main()
