@@ -15,7 +15,7 @@ from lbank_telegram_transport import TelegramTransport
 from lbank_zb.public import PublicClient
 
 LOG = logging.getLogger("lbank_minute_observer")
-POLICY = "minute_observer_v1"
+POLICY = "minute_observer_v2"
 FEE, SLIP, FUNDING = .0006, .0002, .0001
 KST = timezone(timedelta(hours=9))
 
@@ -117,16 +117,30 @@ def plan(name,d,level,quote,one,five,active,noise):
     p.update(entry=round(e,1),stop=round(s,1),invalidation=round(s,1))
     if not levels:
         return dict(p,status="target_room_unknown")
+    # Never leap over the nearest obstacle to manufacture acceptable R:R.
+    # Apply the buffer before testing direction; expose rejected barriers only
+    # as diagnostics, not as an actionable target.
+    p["nearest_barrier"]=round(levels[0],1)
     t=levels[0]-d*e*.00015
-    loss=-net(d,e,s,True)
-    rr=net(d,e,t)/loss if loss>0 else None
-    p.update(target1=round(t,1),target2=round(levels[1]-d*e*.00015,1) if len(levels)>1 else None,
-             net_rr=round(rr,2) if rr is not None else None)
-    if d*(t-e)<=0 or rr is None or rr<2 or abs(s-e)/e>.006:
-        return dict(p,status="insufficient_room_or_risk")
-    # Break-even accounting is estimated; no stop order is placed.
-    p.update(protection_watch=round(e+d*max(e*.002,abs(e-s)),1))
+    e_tick=round(e,1)
+    s_tick=(math.floor(s*10)/10 if d==1 else math.ceil(s*10)/10)
+    t_tick=(math.floor(t*10)/10 if d==1 else math.ceil(t*10)/10)
+    p.update(entry=e_tick,stop=s_tick,invalidation=s_tick)
+    if d*(t_tick-e_tick)<=0:
+        return dict(p,status="barrier_too_close")
+    loss=-net(d,e_tick,s_tick,True)
+    rr=net(d,e_tick,t_tick)/loss if loss>0 else None
+    p.update(net_rr=round(rr,2) if rr is not None else None)
+    if rr is None or rr<2 or abs(s_tick-e_tick)/e_tick>.006:
+        return dict(p,status="insufficient_room_or_risk",diagnostic_target=round(t_tick,1))
+    p["target1"]=t_tick
+    if len(levels)>1:
+        t2=levels[1]-d*e*.00015
+        t2=(math.floor(t2*10)/10 if d==1 else math.ceil(t2*10)/10)
+        if d*(t2-t_tick)>0: p["target2"]=t2
+    p.update(protection_watch=round(e_tick+d*max(e_tick*.002,abs(e_tick-s_tick)),1))
     return dict(p,status="candidate_observation" if active else "watch_only")
+
 
 
 def analyse(snap,quote,market,book,at):
@@ -189,7 +203,16 @@ def analyse(snap,quote,market,book,at):
         result["priority"]=["D","C","A","B"] if fast>=0 else ["D","B","A","C"]
     elif fast<0 and not up: result["priority"]=["B","A","D","C"]
     elif fast>0 and not down: result["priority"]=["C","D","A","B"]
+    if not ranged:
+        plans[-1].update(status="range_not_confirmed",triggered=False,target1=None,target2=None,
+                         net_rr=None)
+        result["priority"]=[k for k in result["priority"] if k!="D"]+["D"]
     result["plans"]=sorted(plans,key=lambda p:result["priority"].index(p["type"]))
+    result["qualified_priority"]=[p["type"] for p in result["plans"] if p["status"]=="candidate_observation"]
+    result["coverage"]={k:{"bars":f["count"],"votes":len(scores.get(k,{}).get("votes",{})),
+                            "ema200_ready":f.get("ema",{}).get("200") is not None}
+                        for k,f in frames.items()}
+    result["mixed_timeframes"]=d5 is not None and d15 is not None and d5!=d15
     # A/D can remain observation levels without a confirmed reversal or range.
     result.update(ready=True,reason="observation_only",regime="bearish" if d5==-1 else "bullish" if d5==1 else "neutral")
     return result
@@ -197,16 +220,33 @@ def analyse(snap,quote,market,book,at):
 
 def format_notice(r):
     at=datetime.fromtimestamp(r["at"],KST).strftime("%m-%d %H:%M:%S")
+    qualified=r.get("qualified_priority",[])
     lines=["[LBank BTCUSDT | 1분 관찰 · 진입 미확정]",at+" KST",
-           f'최근 체결가 {r["quote"]:,.1f} | 우선순위 '+"/".join(r["priority"])]
+           f'최근 체결가 {r["quote"]:,.1f}',
+           "관찰 우선순위: "+"/".join(r["priority"]),
+           "현재 진입 검토 가능 후보: "+("/".join(qualified) if qualified else "없음 · 진입 보류")]
+    if r.get("mixed_timeframes"):
+        lines.append("5분/15분 방향 충돌 · 반등과 추세 전환 구분 필요")
+    if r.get("coverage"):
+        lines.append("연속 봉: "+"/".join(f'{k} {v["bars"]}개' for k,v in r["coverage"].items()))
+        if any(v["votes"]<3 for k,v in r["coverage"].items() if k in ("1h","4h")):
+            lines.append("상위 시간봉 지표 부족 · 전체 추세 미확정")
+    labels={"watch_only":"조건 미충족 · 관찰","candidate_observation":"조건 충족 후보 · 정식 진입 미확정",
+            "insufficient_room_or_risk":"순손익비/위험 기준 미충족","barrier_too_close":"가까운 지지·저항으로 목표 설정 불가",
+            "target_room_unknown":"목표 설정 근거 부족","atr_missing":"ATR 부족","range_not_confirmed":"박스권 미확인"}
+    conditions={"A":"반등 저항 후 재하락","B":"하단 이탈 및 매도 재가속","C":"상단 돌파 및 유지","D":"박스권 확인 후 경계 반응"}
     for p in r["plans"]:
-        lines.append(f'{p["type"]} {"롱" if p["direction"]==1 else "숏"} 관찰 {p["watch"]:,.1f} / {p["status"]}')
-        if p["target1"] is not None and p["net_rr"] is not None:
-            lines.append(f'  가정 진입 {p["entry"]:,.1f} 손절 {p["stop"]:,.1f} 목표 {p["target1"]:,.1f} 순R {p["net_rr"]:.2f}')
-    if r.get("crosscheck"):
-        lines.append("지표 합산(가설): "+"/".join(f'{k}:{v["score"]}' for k,v in r["crosscheck"].items() if v["score"] is not None))
+        lines.append(f'{p["type"]} {"롱" if p["direction"]==1 else "숏"} 관찰 {p["watch"]:,.1f} · {conditions[p["type"]]}')
+        lines.append("  "+labels.get(p["status"],"조건 미확인"))
+        if p["status"]=="candidate_observation" and p["target1"] is not None and p["net_rr"] is not None:
+            lines.append(f'  가정 진입 {p["entry"]:,.1f} 손절 {p["stop"]:,.1f} 목표1 {p["target1"]:,.1f} 순R {p["net_rr"]:.2f}')
+            if p["target2"] is not None: lines.append(f'  목표2 {p["target2"]:,.1f}')
+            lines.append(f'  수익 보호 관찰 {p["protection_watch"]:,.1f}')
+        elif p.get("nearest_barrier") is not None and p["status"]!="range_not_confirmed":
+            lines.append(f'  인접 장애물 {p["nearest_barrier"]:,.1f} · 진입/손절/목표 미확정')
     lines.append("관찰 전용 · 자동주문 없음 · 미검증 비용/체결 · 정식 신호 잠금 유지")
     if r["missing"]: lines.append("미확인: "+", ".join(r["missing"]))
+
     return "\n".join(lines)
 
 
