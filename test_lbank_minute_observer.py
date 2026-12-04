@@ -166,6 +166,16 @@ class TrendEventGateTests(unittest.TestCase):
         self.assertIsNone(gate.evaluate(self.report(5,58770)))
         self.assertIsNone(gate.evaluate(self.report(6,58850)))
         self.assertEqual(gate.evaluate(self.report(7,58930))["direction"],1)
+    def test_fresh_minute_trend_during_five_minute_warmup(self):
+        gate = TrendEventGate()
+        candidates = CandidateEventGate()
+        for i, price in enumerate((59000, 58930, 58850, 58770)):
+            report = dict(self.report(i, price), ready=False,
+                          reason="fresh_history_insufficient", plans=[])
+            event = gate.evaluate(report)
+            self.assertEqual(candidates.evaluate(report), [])
+        self.assertEqual(event["direction"], -1)
+
     def test_gap_and_quote_reversal_do_not_emit(self):
         gate=TrendEventGate()
         for i,c in ((0,59000),(1,58900),(3,58700),(4,58600),(5,58500)):
