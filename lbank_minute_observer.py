@@ -324,7 +324,8 @@ class TrendEventGate:
 
     def evaluate(self, report):
         f=report.get("frames",{}).get("1m",{})
-        if not report.get("ready") or f.get("status")!="fresh":
+        if f.get("status")!="fresh" or (not report.get("ready") and
+                report.get("reason")!="fresh_history_insufficient"):
             self.history=[]
             return None
         try:
