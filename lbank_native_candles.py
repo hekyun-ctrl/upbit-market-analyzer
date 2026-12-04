@@ -456,11 +456,17 @@ class NativeCandleThread(threading.Thread):
                     trust_env=True, headers={"Origin": "https://www.lbank.com"}) as reference_session:
                 finalizer = asyncio.create_task(self._final_minutes(reference_session, store))
                 LOG.info("NATIVE_INDEPENDENT_MINUTE_RECOVERY_STARTED source=dual_final_reply")
+                stream = asyncio.create_task(self._stream(store))
                 try:
-                    await self._stream(store)
+                    done, _ = await asyncio.wait((stream, finalizer),
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                    raise RuntimeError("native collector task exited")
                 finally:
                     finalizer.cancel()
-                    await asyncio.gather(finalizer, return_exceptions=True)
+                    stream.cancel()
+                    await asyncio.gather(finalizer, stream, return_exceptions=True)
         finally:
             store.db.close()
 
