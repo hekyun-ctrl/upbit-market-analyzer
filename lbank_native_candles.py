@@ -145,6 +145,72 @@ class NativeCandleStore:
         self.current, self.last_seen = None, None
         self.pending_close, self.close_reference = None, None
 
+    def recover_reference_minute(self, reference, wall_received):
+        """Seal only a missing minute backed by two identical boundary replies.
+
+        This is exchange trade-chart evidence, not mark/index history or a
+        synthetic candle. A sealed minute is immutable; contradictory partial
+        stream evidence remains a gap. Actual arrival time is never backdated.
+        """
+        if not self.reconcile_closes or not isinstance(reference, dict):
+            return []
+        try:
+            start = reference["start"]
+            end = start + 60
+            server_ms = reference["server_ms"]
+            received_ms = reference["received_ms"]
+            updated = reference["updated"]
+            if (type(start) is not int or start <= 0 or start % 60
+                    or type(updated) is not int or type(server_ms) is not int
+                    or type(received_ms) is not int
+                    or set(reference["corroborated_routes"]) != {WS_URL, "wss://uuws.lbank.com/ws/v3"}
+                    or not end*1000 <= server_ms <= (end+MINUTE_REFERENCE_GRACE)*1000
+                    or not server_ms <= received_ms <= (end+MINUTE_REFERENCE_GRACE)*1000
+                    or not end <= updated <= server_ms//1000
+                    or not math.isfinite(wall_received)
+                    or wall_received < max(end+MINUTE_REFERENCE_GRACE, received_ms/1000)):
+                return []
+            keys = ("open", "high", "low", "close", "volume", "turnover")
+            final = {key: float(reference[key]) for key in keys}
+            o,h,l,c,v,t = (final[key] for key in keys)
+            if (not all(math.isfinite(x) for x in (o,h,l,c,v,t))
+                    or min(o,h,l,c) <= 0 or h < max(o,l,c) or l > min(o,h,c)
+                    or min(v,t) < 0 or not l*v-1e-6 <= t <= h*v+1e-6):
+                return []
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return []
+        with self.db:
+            prior = self.db.execute(
+                "SELECT * FROM native_bars WHERE period=60 AND start=?", (start,)).fetchone()
+            if prior is not None:
+                if prior["quality"] == "stream_closed":
+                    return []
+                if not consistent_final_minute(prior, final):
+                    LOG.warning("NATIVE_MINUTE_GAP_REPAIR_REJECTED start=%d reason=partial_conflict", start)
+                    return []
+            # Never overwrite a still-open minute. The boundary and two final
+            # replies are required even if the primary feed is disconnected.
+            self.db.execute("INSERT OR REPLACE INTO native_bars VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (60,start,o,h,l,c,v,t,updated,"stream_closed"))
+            self.db.execute("INSERT OR REPLACE INTO native_arrivals VALUES(?,?,?,?)",
+                            (60,start,int(wall_received),"lbank_native_dual_final_reply_recovery"))
+            if self.current == start:
+                self.current, self.last_seen = None, None
+            if self.pending_close == start:
+                self.pending_close, self.close_reference = None, None
+            self.server_time = max(self.server_time, server_ms/1000)
+            bucket = start//300*300
+            existing = self.db.execute(
+                "SELECT 1 FROM native_bars WHERE period=300 AND start=? AND quality='stream_closed'",
+                (bucket,)).fetchone()
+            finished = None if existing else self._aggregate(bucket)
+            if finished is not None:
+                self.db.execute("INSERT OR IGNORE INTO native_arrivals VALUES(?,?,?,?)",
+                                (300,bucket,int(wall_received),"lbank_native_1m_derived_5m"))
+        LOG.info("NATIVE_MINUTE_GAP_REPAIRED start=%d source=dual_final_reply derived_5m=%s",
+                 start, finished is not None)
+        return [finished] if finished is not None else []
+
     def reference_minute(self, reference, wall_received):
         """Use both ticketed replies only while the corresponding minute is mutable."""
         start = reference["start"]
@@ -253,6 +319,13 @@ class NativeCandleStore:
                     self.db.execute("INSERT OR REPLACE INTO native_snapshots VALUES(?,?,?)",
                                     (start, json.dumps(raw), int(frame["w"])))
                     continue  # Snapshot is still forming, never usable as a close.
+                # Independently recovered closes cannot be reopened by a
+                # delayed stream frame, even just after reconnect.
+                sealed = self.db.execute(
+                    "SELECT 1 FROM native_bars WHERE period=60 AND start=? AND quality='stream_closed'",
+                    (start,)).fetchone()
+                if sealed:
+                    continue
                 if start == self.pending_close:
                     prior = self.db.execute("SELECT * FROM native_bars WHERE period=60 AND start=?",
                                             (start,)).fetchone()
@@ -363,16 +436,38 @@ class NativeCandleThread(threading.Thread):
                 store.reference_minute(reference, time.time())
             await asyncio.sleep(max(0, deadline - time.time()))
             try:
-                for bar in store.flush_minute(time.time()):
+                now = time.time()
+                for bar in store.flush_minute(now):
                     LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
+                # The independent capture survives a primary socket close.
+                # If normal closure failed, the same two final replies can
+                # recover the missing minute without inventing trades.
+                if reference:
+                    for bar in store.recover_reference_minute(reference, now):
+                        LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
             except sqlite3.Error as exc:
                 LOG.warning("NATIVE_MINUTE_CLOSE_STORAGE_FAILURE exception=%s", type(exc).__name__)
 
     async def _run(self):
         store = NativeCandleStore(self.path, reconcile_closes=True)
+        try:
+            # Keep boundary requests alive across primary WS reconnects.
+            async with aiohttp.ClientSession(
+                    trust_env=True, headers={"Origin": "https://www.lbank.com"}) as reference_session:
+                finalizer = asyncio.create_task(self._final_minutes(reference_session, store))
+                LOG.info("NATIVE_INDEPENDENT_MINUTE_RECOVERY_STARTED source=dual_final_reply")
+                try:
+                    await self._stream(store)
+                finally:
+                    finalizer.cancel()
+                    await asyncio.gather(finalizer, return_exceptions=True)
+        finally:
+            store.db.close()
+
+    async def _stream(self, store):
         delay = 2
         while True:
-            heartbeat = finalizer = None
+            heartbeat = None
             try:
                 async with aiohttp.ClientSession(
                     trust_env=True, headers={"Origin": "https://www.lbank.com"}
@@ -383,7 +478,6 @@ class NativeCandleThread(threading.Thread):
                             "a": {"i": "BTCUSDT_5m"},
                             "e": json.dumps({"bvc": "202", "isUsd": 1})})
                         heartbeat = asyncio.create_task(self._heartbeat(ws))
-                        finalizer = asyncio.create_task(self._final_minutes(session, store))
                         LOG.info("NATIVE_CANDLES_CONNECTED entry_readiness=see_NATIVE_ENTRY_STATUS")
                         next_log = 0
                         async for msg in ws:
@@ -398,6 +492,8 @@ class NativeCandleThread(threading.Thread):
                                         next_log = time.monotonic() + 60
                             elif msg.type == aiohttp.WSMsgType.ERROR:
                                 raise RuntimeError("websocket error")
+                        LOG.warning("NATIVE_CANDLES_STREAM_ENDED close_code=%s retry_seconds=%s",
+                                    ws.close_code, delay)
             except Exception as exc:
                 safe_reason = str(exc) if str(exc) in (
                     "oversized or incomplete compressed frame", "oversized frame",
@@ -409,7 +505,7 @@ class NativeCandleThread(threading.Thread):
                 LOG.warning("NATIVE_CANDLES_RECONNECT exception=%s reason=%s retry_seconds=%s",
                             type(exc).__name__, safe_reason, delay)
             finally:
-                tasks = [task for task in (heartbeat, finalizer) if task is not None]
+                tasks = [task for task in (heartbeat,) if task is not None]
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
