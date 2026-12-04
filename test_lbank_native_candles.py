@@ -199,6 +199,62 @@ class NativeCandlesTests(unittest.TestCase):
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM native_arrivals").fetchone()[0], 0)
         self.assertEqual(store.db.execute("SELECT COUNT(*) FROM native_bars WHERE quality='gap'").fetchone()[0], 2)
 
+    def dual_reference(self, start, **changes):
+        end = start+60
+        ref = dict(start=start, updated=end, server_ms=end*1000+500,
+                   received_ms=end*1000+700,
+                   corroborated_routes=["wss://uuws.lbank.com/ws/v3",
+                                        "wss://uuws.rerrkvifj.com/ws/v3"],
+                   open=100, high=103, low=98, close=101, volume=2, turnover=200)
+        ref.update(changes)
+        return ref
+
+    def test_dual_reference_repairs_disconnected_minute_and_preserves_arrival(self):
+        store = self.make_store(reconcile_closes=True)
+        store.ingest(frame(raw(3000, volume=1)), 3059, wall_received=3059.2)
+        store.disconnected()
+        ref = self.dual_reference(3000)
+        self.assertEqual(store.recover_reference_minute(ref, 3062.1), [])
+        row = store.db.execute("SELECT quality,volume FROM native_bars WHERE start=3000").fetchone()
+        self.assertEqual(tuple(row), ("stream_closed", 2))
+        arrival = store.db.execute("SELECT received,source FROM native_arrivals WHERE start=3000").fetchone()
+        self.assertEqual(tuple(arrival), (3062,"lbank_native_dual_final_reply_recovery"))
+        store.ingest(frame(raw(3000, volume=3, updated=3059)), 3063, wall_received=3063)
+        self.assertEqual(store.db.execute("SELECT volume FROM native_bars WHERE start=3000").fetchone()[0], 2)
+        store.recover_reference_minute(self.dual_reference(3000, volume=3, turnover=300), 3064)
+        self.assertEqual(store.db.execute("SELECT volume FROM native_bars WHERE start=3000").fetchone()[0], 2)
+
+    def test_recovered_missing_minute_restores_five_minute_aggregation(self):
+        store = self.make_store(reconcile_closes=True)
+        with store.db:
+            for t in (3000,3060,3180,3240):
+                store.db.execute("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                 (60,t,100,103,98,101,2,200,t+60,"stream_closed"))
+        closed, = store.recover_reference_minute(self.dual_reference(3120), 3303)
+        self.assertEqual((closed["start"],closed["volume"],closed["close"]), (3000,10,101))
+        self.assertEqual(store.db.execute("SELECT received FROM native_arrivals WHERE period=300 AND start=3000").fetchone()[0], 3303)
+        self.assertEqual(store.recover_reference_minute(self.dual_reference(3120), 3304), [])
+
+    def test_recovery_rejects_single_route_wrong_time_and_invalid_geometry(self):
+        for changes in ({"corroborated_routes":["wss://uuws.lbank.com/ws/v3"]},
+                        {"server_ms":3059000}, {"received_ms":3063000},
+                        {"updated":3059}, {"high":99}, {"volume":-1},
+                        {"turnover":9999}, {"close":float("nan")}):
+            with self.subTest(changes=changes):
+                store = self.make_store(reconcile_closes=True)
+                self.assertEqual(store.recover_reference_minute(self.dual_reference(3000, **changes), 3064), [])
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM native_bars").fetchone()[0], 0)
+        store = self.make_store(reconcile_closes=True)
+        store.recover_reference_minute(self.dual_reference(3000), 3061.5)
+        self.assertEqual(store.db.execute("SELECT COUNT(*) FROM native_bars").fetchone()[0], 0)
+
+    def test_recovery_refuses_partial_conflict(self):
+        store = self.make_store(reconcile_closes=True)
+        store.ingest(frame(raw(3000, volume=3)), 3059, wall_received=3059.2)
+        store.disconnected()
+        store.recover_reference_minute(self.dual_reference(3000), 3062.1)
+        self.assertEqual(tuple(store.db.execute("SELECT quality,volume FROM native_bars").fetchone()), ("gap",3))
+
     def test_gap_at_boundary_prevents_closure(self):
         store = self.make_store()
         store.ingest(frame(raw(3000)), 1)
