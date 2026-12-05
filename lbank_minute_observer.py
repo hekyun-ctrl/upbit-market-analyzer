@@ -3,12 +3,15 @@ import json
 import logging
 import math
 import os
+import sqlite3
+from pathlib import Path
+from contextlib import closing
 import statistics
 import threading
 import time
 from datetime import datetime, timezone, timedelta
 
-from lbank_market_read import snapshot, PERIODS
+from lbank_market_read import snapshot, PERIODS, read_bars
 from lbank_native_entry import wilder_rsi_series
 from lbank_orderbook_shadow import extract_features
 from lbank_telegram_transport import TelegramTransport
@@ -446,6 +449,88 @@ def swing_notice(report, pick):
             f"목표 {pick['target1']:,.1f} · 비용 차감 손익비 {pick['net_rr']:.2f}\n"
             "완료 1분봉 판정 · 체결 및 수익 미보장 · 정식 진입 미확정")
 
+def repair_swing_frames(snap, audit_path, now):
+    """Use archived validated BTCUSDT 5m replies only for missing intervals."""
+    frames = snap["intervals"]
+    base = {row[0]: row for row in frames["5m"]["bars"]}
+    end = int(now) // 300 * 300
+    first = end - 250 * 300
+    if not audit_path.is_file():
+        return 0
+    with closing(sqlite3.connect(audit_path.resolve().as_uri() + "?mode=ro", uri=True)) as audit:
+        records = audit.execute("""SELECT start,payload FROM candle_checks
+            WHERE status IN ('matched','native_derived_missing') AND start>=? AND start<?""",
+            (first, end)).fetchall()
+    recovered = []
+    from lbank_zb.candle_evidence import REFERENCE_ROUTES, EVIDENCE_GRACE
+    routes = {url for url, _ in REFERENCE_ROUTES}
+    for start, payload in records:
+        if start in base or start % 300:
+            continue
+        try:
+            ref = json.loads(payload)["reference"]
+            closed = start + 300
+            if (ref["start"] != start or ref["source"] not in routes or not ref["ticket"]
+                    or ref["source"] not in ref["corroborated_routes"]
+                    or not closed <= ref["updated"] <= ref["server_ms"] / 1000 <= closed + EVIDENCE_GRACE
+                    or not 0 <= ref["received_ms"] - ref["server_ms"] <= EVIDENCE_GRACE * 1000):
+                continue
+            values = [float(ref[k]) for k in ("open","high","low","close","volume","turnover")]
+            o,h,l,c,v,t = values
+            if not all(map(math.isfinite, values)) or not (0 < l <= min(o,c) <= max(o,c) <= h and min(v,t) >= 0):
+                continue
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+        base[start] = [start, *values]
+        recovered.append(start)
+    if recovered:
+        with closing(sqlite3.connect(":memory:")) as merged:
+            merged.execute("CREATE TABLE native_bars(start,open,high,low,close,volume,turnover,period,quality)")
+            merged.executemany("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,300,'stream_closed')", base.values())
+            for name in ("5m", "15m"):
+                previous = frames[name]
+                rebuilt = read_bars(merged, PERIODS[name], now)
+                # Preserve older 15m history outside the 5m snapshot window.
+                rows = {r[0]:r for r in previous["bars"]}
+                rows.update({r[0]:r for r in rebuilt["bars"]})
+                bars = [rows[k] for k in sorted(rows)][-250:]
+                count = 0
+                for row in reversed(bars):
+                    if row[0] != rebuilt["expected_close_epoch"] - (count+1)*PERIODS[name]:
+                        break
+                    count += 1
+                previous.update(bars=bars, consecutive_latest_bars=count, bar_count=len(bars),
+                                missing_in_requested_window=250-len(bars), source="lbank_native_and_audited_5m")
+                if count:
+                    previous.update(status="fresh", last_close_epoch=rebuilt["expected_close_epoch"],
+                                    age_seconds=int(now)-rebuilt["expected_close_epoch"])
+    return len(recovered)
+
+
+def candle_health(path, healthy, now, sender):
+    """Persist debounced candle availability and ordered delivery across restarts."""
+    with closing(sqlite3.connect(path, timeout=3)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY, down INTEGER, since INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, down INTEGER, stamp INTEGER)")
+        db.execute("INSERT OR IGNORE INTO health VALUES(1,0,NULL)")
+        down, since = db.execute("SELECT down,since FROM health WHERE id=1").fetchone()
+        since = None if healthy else (int(now) if since is None else since)
+        state = 0 if healthy else int(down or now-since >= 90)
+        if state != down:
+            db.execute("INSERT INTO notices(down,stamp) VALUES(?,?)", (state,int(now)))
+        db.execute("UPDATE health SET down=?,since=? WHERE id=1", (state,since))
+        db.commit()
+        db.execute("BEGIN IMMEDIATE")
+        event = db.execute("SELECT id,down,stamp FROM notices ORDER BY id LIMIT 1").fetchone()
+        if event:
+            key, stopped, stamp = event
+            label = "스윙 감시 중단 · 연속 완료봉 부족" if stopped else "스윙 봉 감시 복구 · 연속 완료봉 확보"
+            if sender("[ZB BTCUSDT] " + label + " | " + datetime.fromtimestamp(stamp,KST).strftime("%H:%M KST")):
+                db.execute("DELETE FROM notices WHERE id=?", (key,))
+                LOG.info("SWING_CANDLE_NOTICE down=%s acknowledged=true",stopped)
+
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
@@ -458,7 +543,25 @@ class Observer:
 
     def poll(self,now):
         if int(now)//60*60==self.last_minute: return False
-        snap=snapshot(self.path,list(PERIODS),now=now)
+        notify = os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true"
+        health_path = self.path + ".swing_health.sqlite3"
+        try:
+            snap=snapshot(self.path,list(PERIODS),now=now)
+        except (OSError, sqlite3.Error):
+            if notify:
+                candle_health(health_path, False, now, self.sender)
+            raise
+        audit = Path(os.getenv("LBANK_ZB_ENGINE_DB","/data/lbank_zb_engine.sqlite3")).with_name("lbank_zb_candle_evidence.sqlite3")
+        try:
+            recovered = repair_swing_frames(snap,audit,now)
+        except sqlite3.Error as exc:
+            recovered = 0
+            LOG.warning("SWING_ARCHIVE_READ_FAILED type=%s",type(exc).__name__)
+        counts = [snap["intervals"][tf]["consecutive_latest_bars"] for tf in ("1m","5m","15m")]
+        if notify:
+            candle_health(health_path, all(n>=limit for n,limit in zip(counts,(35,35,8))), now, self.sender)
+        if recovered and now % 60 >= 15:
+            LOG.info("SWING_ARCHIVE_RECOVERY verified_5m=%s consecutive=%s", recovered, counts)
         one=snap["intervals"]["1m"]
         if one["status"]!="fresh": return False
         minute=one["last_close_epoch"]
