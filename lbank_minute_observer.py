@@ -377,7 +377,7 @@ def format_trend_event(report,event):
 
 
 
-def swing_candidates(report, snap):
+def swing_candidates(report, snap, max_stop_fraction=.006):
     """Reprice a completed 1m trigger at public depth for a 1-2h structural target."""
     if not report.get("ready") or not report.get("depth"):
         return []
@@ -411,7 +411,7 @@ def swing_candidates(report, snap):
                 continue
         stop = p["stop"]
         risk = d*(entry-stop)
-        if risk <= 0 or risk > entry*.006:
+        if risk <= 0 or risk > entry*max_stop_fraction:
             continue
         if risk + .11 < max(2*frames["1m"]["atr14"], five["atr14"], entry*.0005):
             continue
@@ -479,6 +479,12 @@ class Observer:
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
         swings=swing_candidates(report,snap)
+        # Comparison cohort: preserve live risk limits and log only additional setups.
+        wider = swing_candidates(report, snap, max_stop_fraction=.02)
+        additional = [p for p in wider if abs(p["entry"]-p["stop"])/p["entry"] > .006]
+        LOG.info("SWING_WIDTH_STUDY minute=%s baseline=%s additional=%s plans=%s",
+                 minute, len(swings), len(additional),
+                 json.dumps(additional, allow_nan=False, separators=(",", ":")))
         swing_events=self.swings.evaluate(dict(report,plans=swings))
         LOG.info("SWING_PICK_EVALUATED minute=%s qualified=%s event=%s",minute,len(swings),bool(swing_events))
         if swing_events and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
