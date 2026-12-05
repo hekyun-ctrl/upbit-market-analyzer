@@ -376,12 +376,79 @@ def format_trend_event(report,event):
     return "\n".join(lines)
 
 
+
+def swing_candidates(report, snap):
+    """Reprice a completed 1m trigger at public depth for a 1-2h structural target."""
+    if not report.get("ready") or not report.get("depth"):
+        return []
+    frames = report["frames"]
+    five, fifteen = frames["5m"], frames["15m"]
+    if five.get("count", 0) < 24 or fifteen.get("count", 0) < 8:
+        return []
+    one = snap["intervals"]["1m"]["bars"][-5:]
+    hour_pair = snap["intervals"]["5m"]["bars"][-24:]
+    last = one[-1]
+    picks = []
+    for p in report["plans"]:
+        if p["type"] == "D" or not p["triggered"] or p.get("stop") is None:
+            continue
+        d = p["direction"]
+        entry = report["depth"].get("ask" if d == 1 else "bid")
+        if not entry or not math.isfinite(entry) or entry <= 0:
+            continue
+        if p["type"] == "A":
+            if max(row[2] for row in one[-2:]) < p["watch"] or last[4] >= p["watch"] or entry >= p["watch"]:
+                continue
+        elif d*(entry-p["watch"]) <= 0:
+            continue
+        # Require the higher-frame break when either timeframe disagrees.
+        aligned = all(d*(report["crosscheck"].get(tf, {}).get("score") or 0) > 0 for tf in ("5m", "15m"))
+        index = 2 if d == 1 else 3
+        extreme = max if d == 1 else min
+        if not aligned:
+            level = extreme(row[index] for row in hour_pair[-4:-1])
+            if min(d*(last[4]-level), d*(entry-level), d*(five["close"]-level)) <= 0:
+                continue
+        stop = p["stop"]
+        risk = d*(entry-stop)
+        if risk <= 0 or risk > entry*.006:
+            continue
+        if risk + .11 < max(2*frames["1m"]["atr14"], five["atr14"], entry*.0005):
+            continue
+        # First confirmed 5m pivot from the preceding two hours, or their extreme.
+        levels = [hour_pair[i][index] for i in pivots(hour_pair, index, d == 1)]
+        levels.append(extreme(row[index] for row in hour_pair))
+        ahead = sorted({v for v in levels if d*(v-entry) > 0}, reverse=d == -1)
+        if not ahead:
+            continue
+        target = (math.floor if d == 1 else math.ceil)((ahead[0]-d*entry*.00015)*10)/10
+        loss = -net(d, entry, stop, True)
+        if loss <= 0:
+            continue
+        rr = net(d, entry, target)/loss
+        if not math.isfinite(rr) or rr < 2:
+            continue
+        picks.append(dict(p, entry=entry, target1=target, target2=None, net_rr=rr,
+                          status="candidate_observation"))
+    return picks
+
+
+def swing_notice(report, pick):
+    stamp = datetime.fromtimestamp(report["at"], KST).strftime("%m-%d %H:%M KST")
+    side = "롱" if pick["direction"] == 1 else "숏"
+    return (f"[ZB BTCUSDT | 1~2시간 스윙 관찰 후보] {stamp}\n"
+            f"{pick['type']}형 {side} · 관찰선 {pick['watch']:,.1f}\n"
+            f"호가 기준 진입 {pick['entry']:,.1f} · 구조 손절 {pick['stop']:,.1f}\n"
+            f"목표 {pick['target1']:,.1f} · 비용 차감 손익비 {pick['net_rr']:.2f}\n"
+            "완료 1분봉 판정 · 체결 및 수익 미보장 · 정식 진입 미확정")
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
         self.client=client or PublicClient()
         self.sender=sender or TelegramTransport().send
         self.last_minute=None
+        self.swings=CandidateEventGate()
         self.events=CandidateEventGate()
         self.trends=TrendEventGate()
 
@@ -411,6 +478,17 @@ class Observer:
         report=analyse(snap,q,market,book,at)
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
+        swings=swing_candidates(report,snap)
+        swing_events=self.swings.evaluate(dict(report,plans=swings))
+        LOG.info("SWING_PICK_EVALUATED minute=%s qualified=%s event=%s",minute,len(swings),bool(swing_events))
+        if swing_events and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
+            acknowledged=False
+            try:
+                acknowledged=bool(self.sender(swing_notice(report,swing_events[0])))
+            finally:
+                LOG.info("SWING_PICK_DELIVERY minute=%s acknowledged=%s",minute,acknowledged)
+                if not acknowledged:
+                    self.swings.active_direction=None
         candidates=self.events.evaluate(report)
         trend_event=self.trends.evaluate(report)
         if candidates and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
@@ -425,6 +503,16 @@ class Observer:
 
     def run(self):
         LOG.info("MINUTE_OBSERVER_STARTED policy=%s formal_entry=false orders=false",POLICY)
+        marker=self.path+".swing_alert_v1_ack"
+        if os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true" and not os.path.exists(marker):
+            try:
+                ack=self.sender("[ZB | 스윙 알림 연결 점검] 1~2시간 후보의 자동 감시를 시작했습니다. 이 메시지는 매매 신호가 아닙니다.")
+                LOG.info("SWING_PICK_TRANSPORT_CHECK acknowledged=%s",bool(ack))
+                if ack:
+                    with open(marker,"a",encoding="utf-8"):
+                        pass
+            except Exception as exc:
+                LOG.warning("SWING_PICK_TRANSPORT_CHECK failed type=%s",type(exc).__name__)
         while True:
             try:
                 self.poll(time.time())
