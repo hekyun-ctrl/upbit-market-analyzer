@@ -495,10 +495,9 @@ class Observer:
             ack=self.sender(format_event(report,candidates))
             LOG.info("MINUTE_OBSERVER_NOTIFICATION event=new_qualified_directional_episode routes=%s direction=%s acknowledged=%s formal_entry=false",
                      ",".join(p["type"] for p in candidates),candidates[0]["direction"],bool(ack))
-        elif trend_event and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
-            ack=self.sender(format_trend_event(report,trend_event))
-            LOG.info("MINUTE_OBSERVER_TREND_NOTIFICATION event=significant_direction_change direction=%s minutes=%s delta=%.1f acknowledged=%s formal_entry=false",
-                     trend_event["direction"],trend_event["minutes"],trend_event["delta"],bool(ack))
+        elif trend_event:
+            LOG.info("MINUTE_OBSERVER_TREND_OBSERVED direction=%s minutes=%s delta=%.1f delivery=log_only",
+                     trend_event["direction"],trend_event["minutes"],trend_event["delta"])
         return True
 
     def run(self):
