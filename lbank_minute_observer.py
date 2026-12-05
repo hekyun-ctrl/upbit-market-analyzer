@@ -250,6 +250,9 @@ def format_notice(r):
     return "\n".join(lines)
 
 
+SWING_MIN_NET_RR = 1.8
+
+
 class CandidateEventGate:
     """Only a new, risk-qualified directional episode is a notification event.
 
@@ -258,7 +261,8 @@ class CandidateEventGate:
     only after three consecutive fresh minutes without qualified candidates.
     An observation gap is not evidence that an episode ended.
     """
-    def __init__(self):
+    def __init__(self, min_net_rr=2.0):
+        self.min_net_rr = min_net_rr
         self.active_direction = None
         self.clear_minutes = 0
         self.last_minute = None
@@ -280,7 +284,7 @@ class CandidateEventGate:
             try:
                 d=p["direction"]; e=p["entry"]; s=p["stop"]; t=p["target1"]; rr=p["net_rr"]
                 if (d in (-1,1) and all(math.isfinite(v) and v>0 for v in (e,s,t))
-                        and math.isfinite(rr) and rr>=2
+                        and math.isfinite(rr) and rr>=self.min_net_rr
                         and d*(e-s)>0 and d*(t-e)>0):
                     valid.append(p)
             except (KeyError,TypeError,ValueError):
@@ -426,7 +430,7 @@ def swing_candidates(report, snap, max_stop_fraction=.006):
         if loss <= 0:
             continue
         rr = net(d, entry, target)/loss
-        if not math.isfinite(rr) or rr < 2:
+        if not math.isfinite(rr) or rr < SWING_MIN_NET_RR:
             continue
         picks.append(dict(p, entry=entry, target1=target, target2=None, net_rr=rr,
                           status="candidate_observation"))
@@ -448,7 +452,7 @@ class Observer:
         self.client=client or PublicClient()
         self.sender=sender or TelegramTransport().send
         self.last_minute=None
-        self.swings=CandidateEventGate()
+        self.swings=CandidateEventGate(SWING_MIN_NET_RR)
         self.events=CandidateEventGate()
         self.trends=TrendEventGate()
 
@@ -486,7 +490,7 @@ class Observer:
                  minute, len(swings), len(additional),
                  json.dumps(additional, allow_nan=False, separators=(",", ":")))
         swing_events=self.swings.evaluate(dict(report,plans=swings))
-        LOG.info("SWING_PICK_EVALUATED minute=%s qualified=%s event=%s",minute,len(swings),bool(swing_events))
+        LOG.info("SWING_PICK_EVALUATED minute=%s qualified=%s event=%s min_net_rr=%s",minute,len(swings),bool(swing_events),SWING_MIN_NET_RR)
         if swing_events and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
             acknowledged=False
             try:
