@@ -24,6 +24,11 @@ LOG = logging.getLogger("lbank_native_candles")
 WS_URL = "wss://uuws.rerrkvifj.com/ws/v3"
 MAX_BOUNDARY_DELAY = 15
 MINUTE_REFERENCE_GRACE = 2
+# Preserve the normal publication boundary; allow later independently
+# verified closes and separate websocket cleanup from evidence deadlines.
+MINUTE_REFERENCE_CAPTURE_GRACE = 5
+MINUTE_REFERENCE_RETURN_GRACE = 6
+MINUTE_REFERENCE_CONNECT_LEAD = 18
 
 
 def consistent_final_minute(stream, final):
@@ -164,8 +169,8 @@ class NativeCandleStore:
                     or type(updated) is not int or type(server_ms) is not int
                     or type(received_ms) is not int
                     or set(reference["corroborated_routes"]) != {WS_URL, "wss://uuws.lbank.com/ws/v3"}
-                    or not end*1000 <= server_ms <= (end+MINUTE_REFERENCE_GRACE)*1000
-                    or not server_ms <= received_ms <= (end+MINUTE_REFERENCE_GRACE)*1000
+                    or not end*1000 <= server_ms <= (end+MINUTE_REFERENCE_CAPTURE_GRACE)*1000
+                    or not server_ms <= received_ms <= (end+MINUTE_REFERENCE_CAPTURE_GRACE)*1000
                     or not end <= updated <= server_ms//1000
                     or not math.isfinite(wall_received)
                     or wall_received < max(end+MINUTE_REFERENCE_GRACE, received_ms/1000)):
@@ -185,8 +190,8 @@ class NativeCandleStore:
             if prior is not None:
                 if prior["quality"] == "stream_closed":
                     return []
-                if not consistent_final_minute(prior, final):
-                    LOG.warning("NATIVE_MINUTE_GAP_REPAIR_REJECTED start=%d reason=partial_conflict", start)
+                if prior["updated"] > updated or not consistent_final_minute(prior, final):
+                    LOG.warning("NATIVE_MINUTE_GAP_REPAIR_REJECTED start=%d reason=partial_conflict_or_newer_stream", start)
                     return []
             # Never overwrite a still-open minute. The boundary and two final
             # replies are required even if the primary feed is disconnected.
@@ -348,6 +353,10 @@ class NativeCandleStore:
                         self.pending_close = self.current
                         closed.extend(self._publish_pending(wall_received))
                     else:
+                        interval = None if self.last_seen is None else received - self.last_seen
+                        LOG.warning("NATIVE_MINUTE_CONTINUITY_GAP start=%d successor=%d receipt_gap_s=%s prior_updated=%d successor_updated=%d reason=%s",
+                                    self.current, start, interval, previous["updated"], updated,
+                                    "missing_minute" if start != self.current + 60 else "receipt_interval")
                         self.db.execute("UPDATE native_bars SET quality='gap' WHERE period=60 AND start=?",
                                         (self.current,))
                         self.close_reference = None
@@ -418,35 +427,49 @@ class NativeCandleThread(threading.Thread):
             await asyncio.sleep(6)
             await ws.send_json({"action": "ping", "ping": str(int(time.time()*1000))})
 
-    async def _final_minutes(self, session, store):
-        # candle_evidence also decodes the native recorder's wire format.
+    async def _capture_minute_reference(self, session, end):
         from lbank_zb.candle_evidence import ReferenceDisagreement, capture_reference
+        deadline = end + MINUTE_REFERENCE_CAPTURE_GRACE + MINUTE_REFERENCE_RETURN_GRACE
+        try:
+            reference = await asyncio.wait_for(
+                capture_reference(session, end, period=60, grace=MINUTE_REFERENCE_CAPTURE_GRACE),
+                timeout=max(0, deadline - time.time()))
+        except ReferenceDisagreement:
+            return None, "reference_disagreement"
+        except (OSError, TimeoutError, ValueError, aiohttp.ClientError) as exc:
+            return None, type(exc).__name__
+        if not reference:
+            return None, "reference_missing"
+        if set(reference.get("corroborated_routes", ())) != {WS_URL, "wss://uuws.lbank.com/ws/v3"}:
+            return None, "single_route"
+        return reference, "dual_reference"
 
+    async def _final_minutes(self, session, store):
         while True:
             end = (int(time.time()) // 60 + 1) * 60
-            await asyncio.sleep(max(0, end - 6 - time.time()))
-            deadline = end + MINUTE_REFERENCE_GRACE
-            try:
-                reference = await asyncio.wait_for(
-                    capture_reference(session, end, period=60, grace=MINUTE_REFERENCE_GRACE),
-                    timeout=max(0, deadline - time.time()))
-            except (ReferenceDisagreement, OSError, TimeoutError, ValueError, aiohttp.ClientError):
-                reference = None
+            await asyncio.sleep(max(0, end - MINUTE_REFERENCE_CONNECT_LEAD - time.time()))
+            reference, reason = await self._capture_minute_reference(session, end)
             if reference:
                 store.reference_minute(reference, time.time())
-            await asyncio.sleep(max(0, deadline - time.time()))
+            await asyncio.sleep(max(0, end + MINUTE_REFERENCE_GRACE - time.time()))
             try:
                 now = time.time()
-                for bar in store.flush_minute(now):
-                    LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
-                # The independent capture survives a primary socket close.
-                # If normal closure failed, the same two final replies can
-                # recover the missing minute without inventing trades.
+                # A late dual reply may repair a still-mutable or gap row.
+                # Never overwrite sealed stream candles or newer observations.
                 if reference:
                     for bar in store.recover_reference_minute(reference, now):
                         LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
+                for bar in store.flush_minute(now):
+                    LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
+                row = store.db.execute(
+                    "SELECT quality,updated FROM native_bars WHERE period=60 AND start=?",
+                    (end-60,)).fetchone()
+                if row is None or row["quality"] != "stream_closed":
+                    LOG.warning("NATIVE_MINUTE_RECOVERY_UNRESOLVED start=%d reason=%s quality=%s updated=%s",
+                                end-60, reason, row["quality"] if row else "missing",
+                                row["updated"] if row else None)
             except sqlite3.Error as exc:
-                LOG.warning("NATIVE_MINUTE_CLOSE_STORAGE_FAILURE exception=%s", type(exc).__name__)
+                LOG.warning("NATIVE_MINUTE_CLOSE_STORAGE_FAILURE start=%d exception=%s", end-60, type(exc).__name__)
 
     async def _run(self):
         store = NativeCandleStore(self.path, reconcile_closes=True)
@@ -455,7 +478,7 @@ class NativeCandleThread(threading.Thread):
             async with aiohttp.ClientSession(
                     trust_env=True, headers={"Origin": "https://www.lbank.com"}) as reference_session:
                 finalizer = asyncio.create_task(self._final_minutes(reference_session, store))
-                LOG.info("NATIVE_INDEPENDENT_MINUTE_RECOVERY_STARTED source=dual_final_reply")
+                LOG.info("NATIVE_INDEPENDENT_MINUTE_RECOVERY_STARTED source=dual_final_reply capture_grace_s=%d return_grace_s=%d connect_lead_s=%d", MINUTE_REFERENCE_CAPTURE_GRACE, MINUTE_REFERENCE_RETURN_GRACE, MINUTE_REFERENCE_CONNECT_LEAD)
                 stream = asyncio.create_task(self._stream(store))
                 try:
                     done, _ = await asyncio.wait((stream, finalizer),
