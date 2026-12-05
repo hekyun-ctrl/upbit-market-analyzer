@@ -1,0 +1,439 @@
+"""Read-only BTC perpetual observation. No orders or formal signal permissions."""
+import json
+import logging
+import math
+import os
+import statistics
+import threading
+import time
+from datetime import datetime, timezone, timedelta
+
+from lbank_market_read import snapshot, PERIODS
+from lbank_native_entry import wilder_rsi_series
+from lbank_orderbook_shadow import extract_features
+from lbank_telegram_transport import TelegramTransport
+from lbank_zb.public import PublicClient
+
+LOG = logging.getLogger("lbank_minute_observer")
+POLICY = "minute_observer_v4_trend_events"
+FEE, SLIP, FUNDING = .0006, .0002, .0001
+KST = timezone(timedelta(hours=9))
+
+
+def ema(values, n):
+    if len(values) < n:
+        return None
+    a = statistics.mean(values[:n])
+    for x in values[n:]:
+        a += 2.0 / (n+1) * (x-a)
+    return a
+
+
+def atr(rows, n=14):
+    if len(rows) <= n:
+        return None
+    tr = [max(b[2]-b[3], abs(b[2]-a[4]), abs(b[3]-a[4]))
+          for a,b in zip(rows, rows[1:])]
+    a = statistics.mean(tr[:n])
+    for x in tr[n:]:
+        a = (a*(n-1)+x)/n
+    return a
+
+
+def pivots(rows, index, high):
+    return [i for i in range(2, len(rows)-2)
+            if all((rows[i][index] > rows[j][index] if high else rows[i][index] < rows[j][index])
+                   for j in (i-2,i-1,i+1,i+2))]
+
+
+def divergence(rows, rs):
+    if len(rs) < 20:
+        return None
+    # Wilder series starts at close index 14.
+    offset = len(rows)-len(rs)
+    for high, k, label in ((True,2,"bearish"),(False,3,"bullish")):
+        pp = [i for i in pivots(rows,k,high) if i >= offset]
+        if len(pp) >= 2:
+            a,b=pp[-2:]
+            if b < len(rows)-12:
+                continue
+            if (high and rows[b][k]>rows[a][k] and rs[b-offset]<rs[a-offset]
+                    or not high and rows[b][k]<rows[a][k] and rs[b-offset]>rs[a-offset]):
+                return label
+    return "none"
+
+
+def indicators(data):
+    count = data["consecutive_latest_bars"]
+    rows = data["bars"][-count:] if count and data["status"]=="fresh" else []
+    c = [r[4] for r in rows]
+    out = {"count":len(rows), "last_close_epoch":data["last_close_epoch"],
+           "source":data["source"], "status":data["status"]}
+    if not rows:
+        return out
+    es = {str(n):ema(c,n) for n in (9,21,50,200)}
+    rs = {str(n):wilder_rsi_series(c,n) for n in (7,9,14)}
+    mac = [ema(c[:i],12)-ema(c[:i],26) for i in range(26,len(c)+1)]
+    sig=ema(mac,9)
+    band = None
+    if len(c)>=20:
+        mid=statistics.mean(c[-20:]); sd=statistics.pstdev(c[-20:])
+        band=[mid-2*sd,mid,mid+2*sd]
+    v=sum(r[5] for r in rows[-20:])
+    vwap=sum(r[6] for r in rows[-20:])/v if len(rows)>=20 and v>0 else None
+    avg=statistics.mean(r[5] for r in rows[-21:-1]) if len(rows)>=21 else 0
+    hi=max(r[2] for r in rows[-12:]); lo=min(r[3] for r in rows[-12:])
+    out.update(close=c[-1],ema=es,rsi={k:v[-1] if v else None for k,v in rs.items()},
+        macd=None if sig is None else {"line":mac[-1],"signal":sig,"hist":mac[-1]-sig},
+        bb=band,vwap20=vwap,atr14=atr(rows),volume_multiple=rows[-1][5]/avg if avg>0 else None,
+        divergence=divergence(rows,rs["14"]),swing_high=hi,swing_low=lo,
+        fib_from_low={str(f):lo+(hi-lo)*f for f in (.236,.382,.5,.618,.786)},
+        ema_direction=(1 if es["9"]>es["21"] else -1 if es["9"]<es["21"] else 0)
+            if es["9"] is not None and es["21"] is not None else None)
+    return out
+
+
+def net(d,e,x,stop=False):
+    x=x*(1-d*SLIP) if stop else x
+    return d*(x-e)-FEE*(e+x)-FUNDING*e
+
+
+def plan(name,d,level,quote,one,five,active,noise):
+    p={"type":name,"direction":d,"watch":round(level,1),"triggered":bool(active),
+       "entry":None,"stop":None,"target1":None,"target2":None,"net_rr":None,
+       "formal_entry":False,"status":"watch_only"}
+    if not noise or not math.isfinite(noise) or noise<=0:
+        return dict(p,status="atr_missing")
+    # Hypothetical price at the observed level, not a fill or an authorization.
+    e=quote if active else level
+    swing=min(b[3] for b in one[-5:]) if d==1 else max(b[2] for b in one[-5:])
+    s=min(swing-e*.0002,e-noise) if d==1 else max(swing+e*.0002,e+noise)
+    # Prefer confirmed pivots and latest completed extrema; never derive a
+    # target solely from the desired R:R.
+    k=2 if d==1 else 3
+    levels=[five[i][k] for i in pivots(five,k,d==1)]
+    levels.extend(b[k] for b in five[-6:])
+    levels=sorted(set(x for x in levels if d*(x-e)>0),reverse=d==-1)
+    p.update(entry=round(e,1),stop=round(s,1),invalidation=round(s,1))
+    if not levels:
+        return dict(p,status="target_room_unknown")
+    # Never leap over the nearest obstacle to manufacture acceptable R:R.
+    # Apply the buffer before testing direction; expose rejected barriers only
+    # as diagnostics, not as an actionable target.
+    p["nearest_barrier"]=round(levels[0],1)
+    t=levels[0]-d*e*.00015
+    e_tick=round(e,1)
+    s_tick=(math.floor(s*10)/10 if d==1 else math.ceil(s*10)/10)
+    t_tick=(math.floor(t*10)/10 if d==1 else math.ceil(t*10)/10)
+    p.update(entry=e_tick,stop=s_tick,invalidation=s_tick)
+    if d*(t_tick-e_tick)<=0:
+        return dict(p,status="barrier_too_close")
+    loss=-net(d,e_tick,s_tick,True)
+    rr=net(d,e_tick,t_tick)/loss if loss>0 else None
+    p.update(net_rr=round(rr,2) if rr is not None else None)
+    if rr is None or rr<2 or abs(s_tick-e_tick)/e_tick>.006:
+        return dict(p,status="insufficient_room_or_risk",diagnostic_target=round(t_tick,1))
+    p["target1"]=t_tick
+    if len(levels)>1:
+        t2=levels[1]-d*e*.00015
+        t2=(math.floor(t2*10)/10 if d==1 else math.ceil(t2*10)/10)
+        if d*(t2-t_tick)>0: p["target2"]=t2
+    p.update(protection_watch=round(e_tick+d*max(e_tick*.002,abs(e_tick-s_tick)),1))
+    return dict(p,status="candidate_observation" if active else "watch_only")
+
+
+
+def analyse(snap,quote,market,book,at):
+    result={"policy":POLICY,"at":int(at),"quote":quote,"formal_entry":False,
+            "orders":False,"frames":{k:indicators(v) for k,v in snap["intervals"].items()},
+            "missing":["signed_trade_flow","settled_funding"],"plans":[],"priority":[]}
+    result["funding_forecast"]=market.get("fundingRate")
+    result["open_interest"]=None
+    # The documented public response has no verified OI field/unit.
+    result["missing"].append("open_interest")
+    result["depth"]=book
+    if book is None: result["missing"].append("depth")
+    if result["funding_forecast"] is None: result["missing"].append("current_funding")
+    frames=result["frames"]
+    for k,f in frames.items():
+        if f.get("ema",{}).get("200") is None: result["missing"].append(k+"_EMA200")
+    one_data,five_data=snap["intervals"]["1m"],snap["intervals"]["5m"]
+    a,b=frames["1m"],frames["5m"]
+    if a["count"]<35 or b["count"]<35:
+        return dict(result,ready=False,reason="fresh_history_insufficient")
+    one=one_data["bars"][-a["count"]:]; five=five_data["bars"][-b["count"]:]
+    # Distinct, observable A/B/C/D price conditions from completed candles.
+    prior=one[-4:-1]; last=one[-1]; low=min(r[3] for r in prior); high=max(r[2] for r in prior)
+    fh=max(r[2] for r in five[-3:]); fl=min(r[3] for r in five[-3:])
+    fade=last[4]<last[1] and one[-2][4]>one[-4][4] and quote<last[1]
+    down=last[4]<low and quote<low
+    up=last[4]>high and quote>high
+    d5=b["ema_direction"]; d15=frames.get("15m",{}).get("ema_direction")
+    noise=max(quote*.0005,2*a["atr14"],b["atr14"])
+    result["priority"]=["B","A","D","C"] if d5==-1 else ["C","D","A","B"] if d5==1 else ["D","C","A","B"]
+    if up and d5==-1: result["priority"]=["C","B","A","D"]
+    if down and d5==1: result["priority"]=["B","C","A","D"]
+    # Range observations are not eligible without a balanced range and a reaction.
+    ranged=fh-fl>=2*noise and d5!=d15
+    near_low=quote<=fl+noise*.25; near_high=quote>=fh-noise*.25
+    rd=1 if abs(quote-fl)<abs(quote-fh) else -1
+    rtrigger=ranged and (near_low and rd==1 and up or near_high and rd==-1 and down)
+    plans=[plan("A",-1,max(high,b["ema"]["9"]),quote,one,five,fade,noise),
+           plan("B",-1,low,quote,one,five,down,noise),
+           plan("C",1,high,quote,one,five,up,noise),
+           plan("D",rd,fl if rd==1 else fh,quote,one,five,rtrigger,noise)]
+    # Cross-check rather than requiring every lagging indicator to agree.
+    # These scores are explanatory, not calibrated probabilities.
+    scores={}
+    for name,f in frames.items():
+        if not f.get("count"): continue
+        close=f["close"]; e=f["ema"]; rs=f["rsi"]; mac=f["macd"]
+        votes={}
+        if f["ema_direction"] is not None: votes["ema"]=f["ema_direction"]
+        if rs["9"] is not None: votes["rsi9"]=1 if rs["9"]>55 else -1 if rs["9"]<45 else 0
+        if mac is not None: votes["macd"]=1 if mac["hist"]>0 else -1 if mac["hist"]<0 else 0
+        if f["vwap20"] is not None: votes["vwap20"]=1 if close>f["vwap20"] else -1 if close<f["vwap20"] else 0
+        if f["bb"] is not None: votes["bb_mid"]=1 if close>f["bb"][1] else -1 if close<f["bb"][1] else 0
+        if f["divergence"] in ("bullish","bearish"): votes["divergence"]=1 if f["divergence"]=="bullish" else -1
+        scores[name]={"votes":votes,"score":sum(votes.values()) if votes else None}
+    result["crosscheck"]=scores
+    fast=sum((scores.get(k,{}).get("score") or 0)*w for k,w in (("1m",2),("5m",2),("15m",1)))
+    if book is not None: fast+=1 if book["depth_imbalance5"]>.25 else -1 if book["depth_imbalance5"]<-.25 else 0
+    if not up and not down and abs(fast)<=2 and ranged:
+        result["priority"]=["D","C","A","B"] if fast>=0 else ["D","B","A","C"]
+    elif fast<0 and not up: result["priority"]=["B","A","D","C"]
+    elif fast>0 and not down: result["priority"]=["C","D","A","B"]
+    if not ranged:
+        plans[-1].update(status="range_not_confirmed",triggered=False,target1=None,target2=None,
+                         net_rr=None)
+        result["priority"]=[k for k in result["priority"] if k!="D"]+["D"]
+    result["plans"]=sorted(plans,key=lambda p:result["priority"].index(p["type"]))
+    result["qualified_priority"]=[p["type"] for p in result["plans"] if p["status"]=="candidate_observation"]
+    result["coverage"]={k:{"bars":f["count"],"votes":len(scores.get(k,{}).get("votes",{})),
+                            "ema200_ready":f.get("ema",{}).get("200") is not None}
+                        for k,f in frames.items()}
+    result["mixed_timeframes"]=d5 is not None and d15 is not None and d5!=d15
+    # A/D can remain observation levels without a confirmed reversal or range.
+    result.update(ready=True,reason="observation_only",regime="bearish" if d5==-1 else "bullish" if d5==1 else "neutral")
+    return result
+
+
+def format_notice(r):
+    at=datetime.fromtimestamp(r["at"],KST).strftime("%m-%d %H:%M:%S")
+    qualified=r.get("qualified_priority",[])
+    lines=["[LBank BTCUSDT | 1분 관찰 · 진입 미확정]",at+" KST",
+           f'최근 체결가 {r["quote"]:,.1f}',
+           "관찰 우선순위: "+"/".join(r["priority"]),
+           "현재 진입 검토 가능 후보: "+("/".join(qualified) if qualified else "없음 · 진입 보류")]
+    if r.get("mixed_timeframes"):
+        lines.append("5분/15분 방향 충돌 · 반등과 추세 전환 구분 필요")
+    if r.get("coverage"):
+        lines.append("연속 봉: "+"/".join(f'{k} {v["bars"]}개' for k,v in r["coverage"].items()))
+        if any(v["votes"]<3 for k,v in r["coverage"].items() if k in ("1h","4h")):
+            lines.append("상위 시간봉 지표 부족 · 전체 추세 미확정")
+    labels={"watch_only":"조건 미충족 · 관찰","candidate_observation":"조건 충족 후보 · 정식 진입 미확정",
+            "insufficient_room_or_risk":"순손익비/위험 기준 미충족","barrier_too_close":"가까운 지지·저항으로 목표 설정 불가",
+            "target_room_unknown":"목표 설정 근거 부족","atr_missing":"ATR 부족","range_not_confirmed":"박스권 미확인"}
+    conditions={"A":"반등 저항 후 재하락","B":"하단 이탈 및 매도 재가속","C":"상단 돌파 및 유지","D":"박스권 확인 후 경계 반응"}
+    for p in r["plans"]:
+        lines.append(f'{p["type"]} {"롱" if p["direction"]==1 else "숏"} 관찰 {p["watch"]:,.1f} · {conditions[p["type"]]}')
+        lines.append("  "+labels.get(p["status"],"조건 미확인"))
+        if p["status"]=="candidate_observation" and p["target1"] is not None and p["net_rr"] is not None:
+            lines.append(f'  가정 진입 {p["entry"]:,.1f} 손절 {p["stop"]:,.1f} 목표1 {p["target1"]:,.1f} 순R {p["net_rr"]:.2f}')
+            if p["target2"] is not None: lines.append(f'  목표2 {p["target2"]:,.1f}')
+            lines.append(f'  수익 보호 관찰 {p["protection_watch"]:,.1f}')
+        elif p.get("nearest_barrier") is not None and p["status"]!="range_not_confirmed":
+            lines.append(f'  인접 장애물 {p["nearest_barrier"]:,.1f} · 진입/손절/목표 미확정')
+    lines.append("관찰 전용 · 자동주문 없음 · 미검증 비용/체결 · 정식 신호 잠금 유지")
+    if r["missing"]: lines.append("미확인: "+", ".join(r["missing"]))
+
+    return "\n".join(lines)
+
+
+class CandidateEventGate:
+    """Only a new, risk-qualified directional episode is a notification event.
+
+    No periodic waiting, score or priority-only messages. No 5-minute throttle
+    for a genuinely new opposite-direction candidate. Re-arm the same side
+    only after three consecutive fresh minutes without qualified candidates.
+    An observation gap is not evidence that an episode ended.
+    """
+    def __init__(self):
+        self.active_direction = None
+        self.clear_minutes = 0
+        self.last_minute = None
+
+    def evaluate(self, report):
+        if not report.get("ready"):
+            return []
+        minute = int(report["at"]) // 60
+        if self.last_minute is not None:
+            if minute <= self.last_minute:
+                return []
+            if minute != self.last_minute + 1:
+                self.clear_minutes = 0
+        self.last_minute = minute
+        valid = []
+        for p in report.get("plans", []):
+            if p.get("status") != "candidate_observation" or not p.get("triggered"):
+                continue
+            try:
+                d=p["direction"]; e=p["entry"]; s=p["stop"]; t=p["target1"]; rr=p["net_rr"]
+                if (d in (-1,1) and all(math.isfinite(v) and v>0 for v in (e,s,t))
+                        and math.isfinite(rr) and rr>=2
+                        and d*(e-s)>0 and d*(t-e)>0):
+                    valid.append(p)
+            except (KeyError,TypeError,ValueError):
+                continue
+        sides={p["direction"] for p in valid}
+        if not sides:
+            self.clear_minutes += 1
+            if self.clear_minutes >= 3:
+                self.active_direction = None
+            return []
+        self.clear_minutes = 0
+        if len(sides)!=1:
+            return []  # conflicting qualified directions are not actionable
+        direction=next(iter(sides))
+        if direction==self.active_direction:
+            return []
+        self.active_direction=direction
+        return valid
+
+
+def format_event(report, candidates):
+    """Publish only the event plans, not all rejected observation routes."""
+    event=dict(report,plans=candidates,
+               priority=[p["type"] for p in candidates],
+               qualified_priority=[p["type"] for p in candidates])
+    return format_notice(event).replace(
+        "[LBank BTCUSDT | 1분 관찰 · 진입 미확정]",
+        "[LBank BTCUSDT | 신규 유효 후보 · 진입 미확정]",1)
+
+
+class TrendEventGate:
+    """Independent informational momentum events; no entry/risk permission.
+
+    Replay hypothesis: directional closed-minute displacement must exceed both
+    absolute-percent and ATR thresholds, with current quote still confirming.
+    Only a change of significant direction emits; ordinary waits never emit.
+    """
+    def __init__(self):
+        self.history=[]
+        self.direction=0
+
+    def evaluate(self, report):
+        f=report.get("frames",{}).get("1m",{})
+        if f.get("status")!="fresh" or (not report.get("ready") and
+                report.get("reason")!="fresh_history_insufficient"):
+            self.history=[]
+            return None
+        try:
+            t=int(f["last_close_epoch"]); close=float(f["close"])
+            atr=float(f["atr14"]); quote=float(report["quote"])
+            if not all(math.isfinite(x) and x>0 for x in (close,atr,quote)):
+                return None
+        except (KeyError,TypeError,ValueError,OverflowError):
+            return None
+        if self.history and t<=self.history[-1][0]:
+            return None
+        if self.history and t!=self.history[-1][0]+60:
+            self.history=[]
+        self.history.append((t,close))
+        self.history=self.history[-11:]
+        for n,pct,multiple,minimum in ((3,.003,1.5,2),(10,.0065,2.5,6)):
+            if len(self.history)<=n:
+                continue
+            closes=[x[1] for x in self.history[-n-1:]]
+            delta=closes[-1]-closes[0]
+            d=1 if delta>0 else -1 if delta<0 else 0
+            if not d:
+                continue
+            directional=sum(d*(b-a)>0 for a,b in zip(closes,closes[1:]))
+            if (abs(delta)<max(closes[0]*pct,atr*multiple)
+                    or directional<minimum or d*(quote-closes[0])<abs(delta)*.7):
+                continue
+            if d==self.direction:
+                return None
+            self.direction=d
+            return {"direction":d,"minutes":n,"from":closes[0],"close":close,
+                    "delta":delta,"pct":100*delta/closes[0],"atr":atr}
+        return None
+
+
+def format_trend_event(report,event):
+    at=datetime.fromtimestamp(report["at"],KST).strftime("%m-%d %H:%M:%S")
+    d=event["direction"]
+    trend=report.get("regime")
+    kind=("급반등" if trend=="bearish" else "상승 가속") if d==1 else ("급락 전환" if trend=="bullish" else "하락 가속")
+    lines=["[LBank BTCUSDT | 주요 추세 변화 · 진입 신호 아님]",at+" KST",
+           f'{kind} 포착 | 최근 체결가 {report["quote"]:,.1f}',
+           f'{event["minutes"]}분 완료봉 변화 {event["delta"]:+,.1f} USDT ({event["pct"]:+.2f}%)']
+    p=next((p for p in report.get("plans",[]) if p["type"]==("C" if d==1 else "B")),None)
+    if p:
+        lines.append(f'{p["type"]}형 참고 관찰선 {p["watch"]:,.1f} (진입가 아님)')
+    lines.append("정식 진입 미확정 · 순손익비·손절·목표 별도 검증 필요 · 자동주문 없음")
+    return "\n".join(lines)
+
+
+class Observer:
+    def __init__(self,path=None,client=None,sender=None):
+        self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
+        self.client=client or PublicClient()
+        self.sender=sender or TelegramTransport().send
+        self.last_minute=None
+        self.events=CandidateEventGate()
+        self.trends=TrendEventGate()
+
+    def poll(self,now):
+        if int(now)//60*60==self.last_minute: return False
+        snap=snapshot(self.path,list(PERIODS),now=now)
+        one=snap["intervals"]["1m"]
+        if one["status"]!="fresh": return False
+        minute=one["last_close_epoch"]
+        if minute==self.last_minute: return False
+        markets,rec=self.client.get("marketData",{"productGroup":"SwapU"})
+        market=self.client.select(markets)
+        q=float(market["lastPrice"]); at=int(time.time())
+        if not math.isfinite(q) or q<=0 or not 0<=at-int(market["lastTime"])<=30 or str(market["instrumentStatus"])!="2":
+            raise ValueError("stale_or_invalid_market")
+        book=None
+        try:
+            depth,record=self.client.get("marketOrder",{"symbol":"BTCUSDT","depth":5})
+            if depth.get("symbol")=="BTCUSDT" and 0<=time.time()-record["received"]<=8:
+                book=extract_features(depth)
+        except Exception as exc:
+            LOG.warning("MINUTE_OBSERVER_DEPTH_UNAVAILABLE type=%s",type(exc).__name__)
+        # Discard snapshots when a further minute closed during the network fetch.
+        at=int(time.time())
+        if at//60*60!=minute or at-int(market["lastTime"])>30:
+            return False
+        report=analyse(snap,q,market,book,at)
+        self.last_minute=minute
+        LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
+        candidates=self.events.evaluate(report)
+        trend_event=self.trends.evaluate(report)
+        if candidates and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
+            ack=self.sender(format_event(report,candidates))
+            LOG.info("MINUTE_OBSERVER_NOTIFICATION event=new_qualified_directional_episode routes=%s direction=%s acknowledged=%s formal_entry=false",
+                     ",".join(p["type"] for p in candidates),candidates[0]["direction"],bool(ack))
+        elif trend_event and os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true":
+            ack=self.sender(format_trend_event(report,trend_event))
+            LOG.info("MINUTE_OBSERVER_TREND_NOTIFICATION event=significant_direction_change direction=%s minutes=%s delta=%.1f acknowledged=%s formal_entry=false",
+                     trend_event["direction"],trend_event["minutes"],trend_event["delta"],bool(ack))
+        return True
+
+    def run(self):
+        LOG.info("MINUTE_OBSERVER_STARTED policy=%s formal_entry=false orders=false",POLICY)
+        while True:
+            try:
+                self.poll(time.time())
+            except Exception as exc:
+                LOG.warning("MINUTE_OBSERVER_UNAVAILABLE type=%s existing_monitor_unchanged=true",type(exc).__name__)
+            time.sleep(5)
+
+
+def start_minute_observer():
+    if os.getenv("LBANK_MINUTE_OBSERVER_ENABLED","true").lower()!="true":
+        return
+    threading.Thread(target=Observer().run,name="lbank-minute-observer",daemon=True).start()
