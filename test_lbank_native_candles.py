@@ -1,10 +1,13 @@
+import asyncio
 import json
 import os
 import tempfile
 import unittest
 import zlib
+from unittest.mock import AsyncMock, patch
 
-from lbank_native_candles import NativeCandleStore, decode_frame, parse_bar
+from lbank_native_candles import (NativeCandleStore, NativeCandleThread, decode_frame, parse_bar,
+                                  MINUTE_REFERENCE_CAPTURE_GRACE, MINUTE_REFERENCE_RETURN_GRACE)
 
 
 def raw(start, period="1m", close=101., volume=2., updated=None):
@@ -237,7 +240,7 @@ class NativeCandlesTests(unittest.TestCase):
 
     def test_recovery_rejects_single_route_wrong_time_and_invalid_geometry(self):
         for changes in ({"corroborated_routes":["wss://uuws.lbank.com/ws/v3"]},
-                        {"server_ms":3059000}, {"received_ms":3063000},
+                        {"server_ms":3059000}, {"received_ms":3066000},
                         {"updated":3059}, {"high":99}, {"volume":-1},
                         {"turnover":9999}, {"close":float("nan")}):
             with self.subTest(changes=changes):
@@ -254,6 +257,53 @@ class NativeCandlesTests(unittest.TestCase):
         store.disconnected()
         store.recover_reference_minute(self.dual_reference(3000), 3062.1)
         self.assertEqual(tuple(store.db.execute("SELECT quality,volume FROM native_bars").fetchone()), ("gap",3))
+
+    def test_delayed_boundary_dual_reply_repairs_gap_without_reopening_successor(self):
+        store = self.make_store(reconcile_closes=True)
+        store.ingest(frame(raw(3000, volume=1, updated=3059)), 3035, wall_received=3059)
+        store.ingest(frame(raw(3000, volume=1, updated=3060)), 3036, wall_received=3060)
+        with self.assertLogs("lbank_native_candles", level="WARNING") as logs:
+            store.ingest(frame(raw(3060, updated=3062)), 3060, wall_received=3062)
+        self.assertIn("receipt_interval", " ".join(logs.output))
+        self.assertEqual(store.db.execute("SELECT quality FROM native_bars WHERE start=3000").fetchone()[0], "gap")
+        ref = self.dual_reference(3000, server_ms=3063400, received_ms=3063600, updated=3060)
+        store.recover_reference_minute(ref, 3066)
+        row = store.db.execute("SELECT quality,volume FROM native_bars WHERE start=3000").fetchone()
+        self.assertEqual(tuple(row), ("stream_closed", 2))
+        self.assertEqual(store.current, 3060)
+        self.assertEqual(store.db.execute("SELECT received FROM native_arrivals WHERE start=3000").fetchone()[0], 3066)
+
+    def test_recovery_rejects_older_independent_update(self):
+        store = self.make_store(reconcile_closes=True)
+        store.ingest(frame(raw(3000, volume=1, updated=3059)), 3059, wall_received=3059)
+        store.ingest(frame(raw(3000, volume=1, updated=3061)), 3061, wall_received=3062)
+        store.disconnected()
+        store.recover_reference_minute(self.dual_reference(3000), 3066)
+        self.assertEqual(store.db.execute("SELECT quality FROM native_bars WHERE start=3000").fetchone()[0], "gap")
+
+    def test_capture_allows_cleanup_beyond_evidence_deadline(self):
+        async def exercise():
+            collector = NativeCandleThread(":memory:")
+            reference = self.dual_reference(3000)
+            with patch("lbank_native_candles.time.time", return_value=3059), \
+                 patch("lbank_zb.candle_evidence.capture_reference", new=AsyncMock(return_value=reference)) as capture:
+                original = asyncio.wait_for
+                with patch("lbank_native_candles.asyncio.wait_for", wraps=original) as wait:
+                    result, reason = await collector._capture_minute_reference(None, 3060)
+                self.assertEqual((result, reason), (reference, "dual_reference"))
+                capture.assert_awaited_once_with(None, 3060, period=60, grace=MINUTE_REFERENCE_CAPTURE_GRACE)
+                self.assertEqual(wait.call_args.kwargs["timeout"],
+                                 1 + MINUTE_REFERENCE_CAPTURE_GRACE + MINUTE_REFERENCE_RETURN_GRACE)
+        asyncio.run(exercise())
+
+    def test_capture_reports_single_route(self):
+        async def exercise():
+            collector = NativeCandleThread(":memory:")
+            ref = self.dual_reference(3000, corroborated_routes=["wss://uuws.lbank.com/ws/v3"])
+            with patch("lbank_native_candles.time.time", return_value=3059), \
+                 patch("lbank_zb.candle_evidence.capture_reference", new=AsyncMock(return_value=ref)):
+                self.assertEqual(await collector._capture_minute_reference(None, 3060), (None, "single_route"))
+        asyncio.run(exercise())
 
     def test_gap_at_boundary_prevents_closure(self):
         store = self.make_store()
