@@ -531,6 +531,97 @@ def candle_health(path, healthy, now, sender):
                 LOG.info("SWING_CANDLE_NOTICE down=%s acknowledged=true",stopped)
 
 
+class PullbackTracker:
+    """One completed-minute decision per fresh pullback in a higher-frame trend."""
+    def __init__(self):
+        self.previous = None
+        self.leg = None
+
+    def observe(self, report):
+        frames = report["frames"]
+        one, five, fifteen = (frames[t] for t in ("1m", "5m", "15m"))
+        stamp = one.get("last_close_epoch")
+        if not report.get("ready") or not report.get("depth") or fifteen.get("count", 0) < 8:
+            self.previous = self.leg = None
+            return "history_or_depth", None
+        close, mean = one["close"], one["ema"]["9"]
+        previous = self.previous
+        self.previous = (stamp, close, mean)
+        if not previous or stamp != previous[0] + 60:
+            self.leg = None
+            return "new_sequence", None
+        scores = [report["crosscheck"][t].get("score") or 0 for t in ("5m", "15m")]
+        direction = 1 if min(scores) >= 1 else -1 if max(scores) <= -1 else 0
+        if not direction or (self.leg and self.leg[0] != direction):
+            self.leg = None
+        if not direction:
+            return "mixed_trend", None
+        d = direction
+        if d * (close - mean) <= 0:
+            if self.leg:
+                _, start, extreme = self.leg
+                self.leg = (d, start, min(close, extreme) if d == 1 else max(close, extreme))
+            elif d * (previous[1] - previous[2]) > 0:
+                self.leg = (d, stamp, close)
+            return "pullback", None
+        if not self.leg:
+            return "waiting", None
+        _, start, extreme = self.leg
+        self.leg = None
+        if stamp - start > 10*60 or d*(close-previous[1]) <= 0:
+            return "late_reclaim", None
+        entry = report["depth"]["ask" if d == 1 else "bid"]
+        risk = max(d*(entry-extreme)+entry*.0002, one["atr14"], entry*.0005)
+        stop = (math.floor if d == 1 else math.ceil)((entry-d*risk)*10)/10
+        if abs(entry-stop) > entry*.006:
+            return "stop_width", None
+        key = "swing_high" if d == 1 else "swing_low"
+        levels = [frame.get(key) for frame in (five, fifteen)]
+        ahead = [level for level in levels if level and d*(level-entry)>0]
+        if not ahead:
+            return "no_target", None
+        target = (math.floor if d == 1 else math.ceil)(((min if d == 1 else max)(ahead)-d*entry*.00015)*10)/10
+        rr = net(d,entry,target)/-net(d,entry,stop,True)
+        if rr < SWING_MIN_NET_RR:
+            return "net_rr", None
+        return "qualified", dict(direction=d,entry=entry,stop=stop,target=target,net_rr=rr)
+
+
+class PullbackStudy:
+    """Replay independently of alert delivery. Ambiguous bars stay unresolved."""
+    def __init__(self):
+        self.tracker = PullbackTracker()
+        self.open_case = None
+        self.last_stamp = None
+
+    def evaluate(self, report, snap):
+        one = snap["intervals"]["1m"]["bars"][-1]
+        stamp = one[0] + 60
+        if self.open_case:
+            started, p = self.open_case
+            d = p["direction"]
+            stopped = one[3] <= p["stop"] if d == 1 else one[2] >= p["stop"]
+            reached = one[2] >= p["target"] if d == 1 else one[3] <= p["target"]
+            outcome = None
+            if stamp != self.last_stamp + 60:
+                outcome = "missing_interval"
+            elif stopped and reached:
+                outcome = "intrabar_order_unknown"
+            elif stopped or reached:
+                outcome = "stop_touch" if stopped else "target_touch"
+            elif stamp-started >= 7200:
+                outcome = "time_exit"
+            if outcome:
+                LOG.info("SWING_PULLBACK_RESULT start=%s end=%s result=%s close=%s", started, stamp, outcome, one[4])
+                self.open_case = None
+        self.last_stamp = stamp
+        reason, pick = self.tracker.observe(report)
+        if pick and self.open_case is None:
+            self.open_case = (stamp,pick)
+            LOG.info("SWING_PULLBACK_CASE start=%s setup=%s",stamp,json.dumps(pick,allow_nan=False))
+        LOG.info("SWING_PULLBACK_FILTER minute=%s result=%s",stamp,reason)
+
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
@@ -540,6 +631,7 @@ class Observer:
         self.swings=CandidateEventGate(SWING_MIN_NET_RR)
         self.events=CandidateEventGate()
         self.trends=TrendEventGate()
+        self.pullback_study=PullbackStudy()
 
     def poll(self,now):
         if int(now)//60*60==self.last_minute: return False
@@ -585,6 +677,11 @@ class Observer:
         report=analyse(snap,q,market,book,at)
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
+        try:
+            self.pullback_study.evaluate(report,snap)
+        except (KeyError, ValueError, TypeError, IndexError, ArithmeticError):
+            LOG.exception("SWING_PULLBACK_STUDY_ERROR")
+            self.pullback_study=PullbackStudy()
         swings=swing_candidates(report,snap)
         # Comparison cohort: preserve live risk limits and log only additional setups.
         wider = swing_candidates(report, snap, max_stop_fraction=.02)
