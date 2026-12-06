@@ -440,14 +440,73 @@ def swing_candidates(report, snap, max_stop_fraction=.006):
     return picks
 
 
+def delayed_status(p, e):
+    d, s, t = p["direction"], p["stop"], p["target1"]
+    if not e or not math.isfinite(e):
+        return "unknown_quote"
+    if min(d*(e-s), d*(t-e), d*(e-p["watch"])) <= 0:
+        return "expired_structure"
+    loss = -net(d,e,s,True)
+    if loss <= 0 or net(d,e,t)/loss < SWING_MIN_NET_RR or abs(e-s)/e > .006:
+        return "expired_risk"
+    return "valid"
+
+
+def response_room(p, bars):
+    bars = bars[-35:]
+    if len(bars)<35 or any(b[0]-a[0]!=60 for a,b in zip(bars,bars[1:])):
+        return False
+    closes = [bar[4] for bar in bars]
+    move = max(statistics.median(abs(b-a) for a,b in zip(closes,closes[h:]))
+               for h in (3,5,10))
+    return all(delayed_status(p,p["entry"]+sign*move)=="valid" for sign in (-1,1))
+
+
+def audit_windows(path, report, bar, candidates):
+    minute = int(report["at"])//60
+    with closing(sqlite3.connect(path,timeout=2)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS windows(start INTEGER,kind TEXT,pick TEXT,last INTEGER,state TEXT,PRIMARY KEY(start,kind))")
+        for start,kind,raw,last,state in db.execute("SELECT * FROM windows").fetchall():
+            age = minute-start
+            if minute<=last:
+                continue
+            p = json.loads(raw)
+            d = p["direction"]
+            for h in (3,5,10):
+                if last < start+h < minute:
+                    LOG.info("SWING_DELAY_CHECK start=%s kind=%s minutes=%s result=missing_sample",start,kind,h)
+            if minute-last>1 and state=="open":
+                state="unknown_gap"
+            stop_touch = bar[3]<=p["stop"] if d==1 else bar[2]>=p["stop"]
+            target_touch = bar[2]>=p["target1"] if d==1 else bar[3]<=p["target1"]
+            if state=="open" and (stop_touch or target_touch):
+                state="unknown_first_bar" if age==1 and p["at"]%60 else "expired_level_touched"
+            book=report.get("depth") or {}
+            entry=book.get("ask" if d==1 else "bid")
+            check=delayed_status(p,entry)
+            if state=="open" and check.startswith("expired"):
+                state=check
+            if state=="open" and check=="unknown_quote":
+                state="unknown_gap"
+            if age in (3,5,10):
+                LOG.info("SWING_DELAY_CHECK start=%s kind=%s minutes=%s result=%s entry=%s",start,kind,age,check if state=="open" else state,entry)
+            if age>=10:
+                db.execute("DELETE FROM windows WHERE start=? AND kind=?",(start,kind))
+            else:
+                db.execute("UPDATE windows SET last=?,state=? WHERE start=? AND kind=?",(minute,state,start,kind))
+        for p in candidates:
+            db.execute("INSERT OR IGNORE INTO windows VALUES(?,?,?,?,?)",
+                       (minute,p["type"],json.dumps(dict(p,at=report["at"])),minute,"open"))
+
+
 def swing_notice(report, pick):
     stamp = datetime.fromtimestamp(report["at"], KST).strftime("%m-%d %H:%M KST")
     side = "롱" if pick["direction"] == 1 else "숏"
-    return (f"[ZB BTCUSDT | 1~2시간 스윙 관찰 후보] {stamp}\n"
+    return (f"[ZB BTCUSDT | 스윙 관찰 후보] {stamp}\n"
             f"{pick['type']}형 {side} · 관찰선 {pick['watch']:,.1f}\n"
             f"호가 기준 진입 {pick['entry']:,.1f} · 구조 손절 {pick['stop']:,.1f}\n"
             f"목표 {pick['target1']:,.1f} · 비용 차감 손익비 {pick['net_rr']:.2f}\n"
-            "완료 1분봉 판정 · 체결 및 수익 미보장 · 정식 진입 미확정")
+            "3·5·10분 가격 변동폭 점검 · 체결 및 수익 미보장 · 정식 진입 미확정")
 
 def repair_swing_frames(snap, audit_path, now):
     """Use archived validated BTCUSDT 5m replies only for missing intervals."""
@@ -683,6 +742,14 @@ class Observer:
             LOG.exception("SWING_PULLBACK_STUDY_ERROR")
             self.pullback_study=PullbackStudy()
         swings=swing_candidates(report,snap)
+        rows = snap["intervals"]["1m"]["bars"]
+        baseline = swings
+        swings = [p for p in baseline if response_room(p,rows)]
+        LOG.info("SWING_RESPONSE_ROOM minute=%s baseline=%s passed=%s",minute,len(baseline),len(swings))
+        try:
+            audit_windows(self.path+".swing_windows.sqlite3",report,rows[-1],baseline)
+        except sqlite3.Error:
+            LOG.exception("SWING_DELAY_AUDIT_UNAVAILABLE")
         # Comparison cohort: preserve live risk limits and log only additional setups.
         wider = swing_candidates(report, snap, max_stop_fraction=.02)
         additional = [p for p in wider if abs(p["entry"]-p["stop"])/p["entry"] > .006]
