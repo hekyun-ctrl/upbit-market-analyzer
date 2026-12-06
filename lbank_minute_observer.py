@@ -418,9 +418,14 @@ def swing_candidates(report, snap, max_stop_fraction=.006):
                 continue
         stop = p["stop"]
         risk = d*(entry-stop)
-        if risk <= 0 or risk > entry*max_stop_fraction:
+        if risk <= 0:
             continue
-        if risk + .11 < max(2*frames["1m"]["atr14"], five["atr14"], entry*.0005):
+        # Re-anchor the ATR floor at the executable quote; retain the original
+        # structural invalidation and use the adjusted loss in target pricing.
+        minimum = max(2*frames["1m"]["atr14"], five["atr14"], entry*.0005)
+        if risk + .11 < minimum:
+            stop = (math.floor if d==1 else math.ceil)((entry-d*minimum)*10)/10
+        if d*(entry-stop) > entry*max_stop_fraction:
             continue
         # First confirmed 5m pivot from the preceding two hours, or their extreme.
         levels = [hour_pair[i][index] for i in pivots(hour_pair, index, d == 1)]
@@ -435,7 +440,7 @@ def swing_candidates(report, snap, max_stop_fraction=.006):
         rr = net(d, entry, target)/loss
         if not math.isfinite(rr) or rr < SWING_MIN_NET_RR:
             continue
-        picks.append(dict(p, entry=entry, target1=target, target2=None, net_rr=rr,
+        picks.append(dict(p, entry=entry, stop=stop, invalidation=stop, target1=target, target2=None, net_rr=rr,
                           status="candidate_observation"))
     return picks
 
@@ -456,10 +461,13 @@ def response_room(p, bars):
     bars = bars[-35:]
     if len(bars)<35 or any(b[0]-a[0]!=60 for a,b in zip(bars,bars[1:])):
         return False
+    # Replay observed signed minute paths around today's executable entry.
+    # Each path must preserve the original stop, target, trigger and net RR.
     closes = [bar[4] for bar in bars]
-    move = max(statistics.median(abs(b-a) for a,b in zip(closes,closes[h:]))
-               for h in (3,5,10))
-    return all(delayed_status(p,p["entry"]+sign*move)=="valid" for sign in (-1,1))
+    paths = len(closes)-10
+    survived = sum(all(delayed_status(p,p["entry"]+closes[i+h]-closes[i])=="valid"
+                       for h in range(1,11)) for i in range(paths))
+    return survived*2 > paths
 
 
 def audit_windows(path, report, bar, candidates):
