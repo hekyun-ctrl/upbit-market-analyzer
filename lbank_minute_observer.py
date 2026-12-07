@@ -689,6 +689,60 @@ class PullbackStudy:
         LOG.info("SWING_PULLBACK_FILTER minute=%s result=%s",stamp,reason)
 
 
+def recovery_watch(report, rows, path, sender):
+    """Watch the registered support across fresh pullbacks on closed bars."""
+    one = report["frames"]["1m"]
+    minute = one["last_close_epoch"]
+    if not rows or rows[-1][0]+60 != minute or report["at"]-minute > 30:
+        return
+    bar = rows[-1]
+    if not report["ready"] or not one.get("atr14"):
+        return
+    with closing(sqlite3.connect(path, timeout=3)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_watch
+            (id TEXT PRIMARY KEY, state TEXT, stamp INTEGER, low REAL, high REAL, extreme REAL)""")
+        row = db.execute("SELECT state,stamp,low,high,extreme FROM recovery_watch WHERE id='btc'").fetchone()
+        if not row:
+            row = ("registered",0,47285.,47420.,47285.)
+        state, last, low, high, extreme = row
+        if minute <= last:
+            return
+        reason = state
+        # A completed cycle rearms only on a new pullback from above the zone.
+        if state == "done" and len(rows)>=2 and rows[-2][3]>high and bar[3]<=high:
+            state = "registered"
+        if state == "armed" and last != minute-60:
+            state = "registered"
+        if state == "registered" and bar[3]<=high and bar[2]>=low and bar[4]>=low:
+            extreme = bar[3]
+            state = "armed"
+        if bar[4]<low:
+            state, reason = "done","support_broken"
+        elif state == "armed":
+            extreme = min(extreme,bar[3])
+            reason = "touched"
+            if bar[4]>high and bar[4]>bar[1]:
+                state, reason = "done","no_fresh_ask"
+                depth = report.get("depth") or {}
+                entry = depth.get("ask")
+                if entry and entry>=high:
+                    stop = math.floor(min(extreme-entry*.0002,entry-one["atr14"])*10)/10
+                    targets = (47700.,47880.,48060.)
+                    rr = statistics.mean(net(1,entry,t) for t in targets)/-net(1,entry,stop,True)
+                    reason = "reward_or_structure"
+                    if entry<targets[0] and stop<entry and rr>=SWING_MIN_NET_RR:
+                        notice = (f"[LBank BTCUSDT | 지지 회복 롱 후보] {datetime.fromtimestamp(minute,KST):%m-%d %H:%M KST}\n"
+                                  f"관찰 {low:,.0f}~{high:,.0f} · 매도호가 {entry:,.1f} · 손절관찰 {stop:,.1f}\n"
+                                  f"목표 47,700 / 47,880 / 48,060 · 균등분할 순손익비 {rr:.2f} · 자동주문 없음")
+                        reason = "acknowledged" if sender(notice) else "delivery_failed"
+                        if reason=="delivery_failed":
+                            state="armed"
+        db.execute("INSERT OR REPLACE INTO recovery_watch VALUES('btc',?,?,?,?,?)",
+                   (state,minute,low,high,extreme))
+        LOG.info("BTC_RECOVERY_WATCH minute=%s zone=%s~%s state=%s reason=%s",minute,low,high,state,reason)
+
+
 class Observer:
     def __init__(self,path=None,client=None,sender=None):
         self.path=path or os.getenv("LBANK_NATIVE_CANDLE_DB","/data/lbank_native_candles.sqlite3")
@@ -751,6 +805,11 @@ class Observer:
             self.pullback_study=PullbackStudy()
         swings=swing_candidates(report,snap)
         rows = snap["intervals"]["1m"]["bars"]
+        if notify:
+            try:
+                recovery_watch(report, rows, self.path+".recovery.sqlite3", self.sender)
+            except (sqlite3.Error, ValueError, OSError) as exc:
+                LOG.warning("BTC_RECOVERY_WATCH_ERROR type=%s", type(exc).__name__)
         baseline = swings
         swings = [p for p in baseline if response_room(p,rows)]
         LOG.info("SWING_RESPONSE_ROOM minute=%s baseline=%s passed=%s",minute,len(baseline),len(swings))
