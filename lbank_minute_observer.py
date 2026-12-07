@@ -696,7 +696,7 @@ def recovery_watch(report, rows, path, sender):
     if not rows or rows[-1][0]+60 != minute or report["at"]-minute > 30:
         return
     bar = rows[-1]
-    if not report["ready"] or not one.get("atr14"):
+    if one.get("status") != "fresh" or not one.get("atr14"):
         return
     with closing(sqlite3.connect(path, timeout=3)) as db, db:
         db.execute("BEGIN IMMEDIATE")
