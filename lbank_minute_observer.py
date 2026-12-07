@@ -253,7 +253,7 @@ def format_notice(r):
     return "\n".join(lines)
 
 
-SWING_MIN_NET_RR = 1.8
+SWING_MIN_NET_RR = 1.5
 
 
 class CandidateEventGate:
