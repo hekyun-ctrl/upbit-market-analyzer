@@ -140,13 +140,14 @@ def evaluate_trend(snap, previous=None):
         if structure and reclaim and improving and (d*spread_slope>0 or
                 (adx_slope is not None and adx_slope<0)):
             early.append(d)
-        if (d*a["score"]>=3 and d*b["score"]>=1 and d*a["ema9_slope"]>0
+        if (d*a["score"]>=(4 if macro==-d else 3) and d*b["score"]>=(3 if macro==-d else 1) and d*a["ema9_slope"]>0
                 and d*a["macd_line_slope"]>0 and d*dm["spread"]>0):
             strong.append(d)
     early=early[0] if len(early)==1 else 0
     strong=strong[0] if len(strong)==1 else 0
     phase="undetermined"; forming=0
-    breached=bool(active and invalid is not None and active*(close-invalid)<=0)
+    prev_side=prev.get("preferred_direction",active)
+    breached=bool(prev_side and invalid is not None and prev_side*(close-invalid)<=0)
     if breached:
         active=0; invalid=None; phase="invalidated"
     if active:
@@ -156,9 +157,9 @@ def evaluate_trend(snap, previous=None):
             if prev.get("opposite_evidence")==strong and stamp-prev["stamp"]==300:
                 active=strong; invalid=None; phase="confirmed"
             else:
-                forming=strong; phase="reversal_forming"
+                forming=strong; active=0; invalid=None; phase="reversal_forming"
         elif early==-active:
-            forming=early; phase="reversal_forming"
+            forming=early; active=0; invalid=None; phase="reversal_forming"
         elif active*a["score"]<1 or active*(a["macd_hist_slope"] or 0)<0:
             phase="correction"
         else:
@@ -178,7 +179,7 @@ def evaluate_trend(snap, previous=None):
         # The invalidation is tied to confirmed five-minute structure, not
         # the latest tick or the individual order stop.
         old=prev.get("invalidation") if prev.get("preferred_direction")==preferred else None
-        if old is not None and preferred*(close-old)>0:
+        if old is not None and not breached and preferred*(close-old)>0:
             invalid=max(old,structural) if preferred==1 else min(old,structural)
         else:
             invalid=structural
@@ -301,7 +302,7 @@ def conditional_plan(report,snap,trend,net):
             "net_rr":chosen[0]["net_rr"],"targets":chosen,"intermediate_barriers":obstacles,
             "nearest_barrier":round(nearest,1),"protection_watch":round(nearest,1),
             "invalidation":s,"trend_invalidation":trend["invalidation"],
-            "macro_ready":trend["macro_ready"],"episode":trend["episode"],
+            "macro_ready":trend["macro_ready"],"macro_direction":trend["macro_direction"],"episode":trend["episode"],
             "status":"conditional_swing_observation","triggered":True,
             "formal_entry":False,"orders":False,
             "conditional_on_barrier_breaks":True}
