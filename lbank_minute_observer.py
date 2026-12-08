@@ -16,7 +16,7 @@ from lbank_native_entry import wilder_rsi_series
 from lbank_orderbook_shadow import extract_features
 from lbank_telegram_transport import TelegramTransport
 from lbank_zb.public import PublicClient
-from lbank_trend_engine import evaluate_trend, derive_three_minute, conditional_plan
+from lbank_trend_engine import evaluate_trend, derive_three_minute, conditional_plan, MIN_NET_RR
 
 LOG = logging.getLogger("lbank_minute_observer")
 POLICY = "minute_observer_v5_multihorizon_trend"
@@ -135,7 +135,7 @@ def plan(name,d,level,quote,one,five,active,noise):
     loss=-net(d,e_tick,s_tick,True)
     rr=net(d,e_tick,t_tick)/loss if loss>0 else None
     p.update(net_rr=round(rr,2) if rr is not None else None)
-    if rr is None or rr<2 or abs(s_tick-e_tick)/e_tick>.006:
+    if rr is None or rr<MIN_NET_RR or abs(s_tick-e_tick)/e_tick>.006:
         return dict(p,status="insufficient_room_or_risk",diagnostic_target=round(t_tick,1))
     p["target1"]=t_tick
     if len(levels)>1:
@@ -270,7 +270,7 @@ def format_notice(r):
     return "\n".join(lines)
 
 
-SWING_MIN_NET_RR = 1.5
+SWING_MIN_NET_RR = MIN_NET_RR
 
 
 class CandidateEventGate:
@@ -281,7 +281,7 @@ class CandidateEventGate:
     only after three consecutive fresh minutes without qualified candidates.
     An observation gap is not evidence that an episode ended.
     """
-    def __init__(self, min_net_rr=2.0):
+    def __init__(self, min_net_rr=MIN_NET_RR):
         self.min_net_rr = min_net_rr
         self.active_direction = None
         self.clear_minutes = 0
