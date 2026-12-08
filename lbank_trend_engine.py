@@ -164,15 +164,21 @@ def evaluate_trend(snap, previous=None):
             phase="correction"
         else:
             phase="confirmed"
+    elif prev.get("forming_direction") and not breached:
+        d=prev["forming_direction"]
+        if strong==d:
+            active=d; phase="confirmed"
+        elif strong==-d and prev.get("opposite_evidence")==strong and stamp-prev["stamp"]==300:
+            active=strong; phase="confirmed"
+        else:
+            # A forming trend may consolidate before confirmation. Do not
+            # flip back on one opposing score while its structure survives.
+            forming=d
+            phase="reversal_forming" if d*a["macd_line_slope"]>0 and strong!=-d else "forming_correction"
     elif strong:
         active=strong; phase="confirmed"
     elif early:
         forming=early; phase="reversal_forming"
-    elif prev.get("forming_direction") and not breached:
-        d=prev["forming_direction"]
-        old=prev.get("invalidation")
-        if old is not None and d*(close-old)>0 and d*a["macd_line_slope"]>0:
-            forming=d; phase="reversal_forming"
     preferred=forming or active
     if preferred:
         structural=a["low"] if preferred==1 else a["high"]
@@ -189,7 +195,7 @@ def evaluate_trend(snap, previous=None):
              and not breached else stamp if preferred else None)
     return dict(result,ready=True,stamp=stamp,direction=active,forming_direction=forming,
                 preferred_direction=preferred,phase=phase,invalidation=invalid,
-                episode=episode,opposite_evidence=strong if strong and strong!=active else 0)
+                episode=episode,opposite_evidence=strong if strong and strong!=preferred else 0)
 
 
 def derive_three_minute(snap):
