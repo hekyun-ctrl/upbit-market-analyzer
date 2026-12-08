@@ -98,6 +98,15 @@ class MinuteObserverTests(unittest.TestCase):
 
 
 class CandidateEventGateTests(unittest.TestCase):
+    def test_unified_net_rr_boundary(self):
+        from lbank_trend_engine import MIN_NET_RR
+        from lbank_minute_observer import SWING_MIN_NET_RR
+        self.assertEqual(MIN_NET_RR, 1.8)
+        self.assertEqual(SWING_MIN_NET_RR, 1.8)
+        for rr, allowed in ((1.79, False), (1.8, True), (1.81, True)):
+            p=self.candidate(); p['net_rr']=rr
+            self.assertEqual(bool(CandidateEventGate().evaluate(self.report(0,[p]))),allowed)
+
     def report(self,minute,plans=(),ready=True):
         return {"at":1800000000+minute*60,"quote":59000,"ready":ready,
                 "priority":["B","A","C","D"],"plans":list(plans),"missing":[]}
