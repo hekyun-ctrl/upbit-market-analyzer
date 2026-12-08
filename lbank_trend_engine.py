@@ -5,6 +5,8 @@ remains unknown. No private API, orders, leverage changes or formal signals.
 import math
 import statistics
 
+MIN_NET_RR = 1.8
+
 
 def ema_series(values, n):
     if len(values) < n:
@@ -291,7 +293,7 @@ def conditional_plan(report,snap,trend,net):
         if source.startswith("5m"): continue
         t=(math.floor if d==1 else math.ceil)((x-d*e*.00015)*10)/10
         rr=net(d,e,t)/loss
-        if d*(t-e)<=0 or rr<2: continue
+        if d*(t-e)<=0 or rr<MIN_NET_RR: continue
         if chosen and d*(t-chosen[-1]["price"])<max(atr5*.75,e*.002): continue
         chosen.append({"price":t,"net_rr":rr,"source":source})
         if len(chosen)==3: break
