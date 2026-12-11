@@ -19,7 +19,7 @@ from lbank_zb.public import PublicClient
 from lbank_trend_engine import evaluate_trend, derive_three_minute, conditional_plan, MIN_NET_RR
 
 LOG = logging.getLogger("lbank_minute_observer")
-POLICY = "minute_observer_v5_multihorizon_trend"
+POLICY = "minute_observer_v6_guarded_trend"
 FEE, SLIP, FUNDING = .0006, .0002, .0001
 KST = timezone(timedelta(hours=9))
 
@@ -223,16 +223,19 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
     result.update(ready=True,reason="observation_only",legacy_regime=legacy_regime,
                   legacy_priority=list(result["priority"]),
                   legacy_qualified_priority=list(result["qualified_priority"]))
-    trend=evaluate_trend(snap,previous_trend)
+    trend=evaluate_trend(snap,previous_trend,quote=quote)
     result["trend"]=trend
     active=trend["direction"]
     preferred=trend["preferred_direction"]
     result["regime"]="bullish" if active==1 else "bearish" if active==-1 else "neutral"
-    result["priority"]=["C","D","A","B"] if preferred==1 else ["B","A","D","C"] if preferred==-1 else ["D","C","B","A"]
+    observed=preferred or trend.get("short_term_direction",0)
+    result["priority"]=["C","D","A","B"] if observed==1 else ["B","A","D","C"] if observed==-1 else result["legacy_priority"]
     result["plans"]=sorted(result["plans"],key=lambda p:result["priority"].index(p["type"]))
     # Old scalp plans remain diagnostic for comparison.
     result["qualified_priority"]=[]
-    result["swing_plan"]=conditional_plan(result,snap,trend,net)
+    pick=conditional_plan(result,snap,trend,net)
+    result["blocked_swing_plan"]=pick if pick and pick["status"]=="blocked_by_nearest_barrier" else None
+    result["swing_plan"]=None if result["blocked_swing_plan"] else pick
     if not trend["macro_ready"]:
         result["missing"].append("full_higher_timeframe_trend")
     return result
@@ -543,12 +546,12 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
         with closing(sqlite3.connect(Path(native_path).resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as native:
             for row in native.execute("SELECT start,open,high,low,close,volume,turnover FROM native_bars WHERE period=300 AND quality='stream_closed' AND start>=? AND start<? ORDER BY start",(first,end)):
                 base[row[0]]=list(row)
-    if not audit_path.is_file():
-        return 0
-    with closing(sqlite3.connect(audit_path.resolve().as_uri() + "?mode=ro", uri=True)) as audit:
-        records = audit.execute("""SELECT start,payload FROM candle_checks
-            WHERE status IN ('matched','native_derived_missing') AND start>=? AND start<?""",
-            (first, end)).fetchall()
+    records=[]
+    if audit_path.is_file():
+        with closing(sqlite3.connect(audit_path.resolve().as_uri() + "?mode=ro", uri=True)) as audit:
+            records = audit.execute("""SELECT start,payload FROM candle_checks
+                WHERE status IN ('matched','native_derived_missing') AND start>=? AND start<?""",
+                (first, end)).fetchall()
     recovered = []
     from lbank_zb.candle_evidence import REFERENCE_ROUTES, EVIDENCE_GRACE
     routes = {url for url, _ in REFERENCE_ROUTES}
@@ -571,7 +574,7 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
             continue
         base[start] = [start, *values]
         recovered.append(start)
-    if recovered:
+    if recovered or (native_path and base):
         with closing(sqlite3.connect(":memory:")) as merged:
             merged.execute("CREATE TABLE native_bars(start,open,high,low,close,volume,turnover,period,quality)")
             merged.executemany("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,300,'stream_closed')", base.values())
@@ -752,7 +755,9 @@ def recovery_watch(report, rows, path, sender):
                     targets = (47700.,47880.,48060.)
                     rr = statistics.mean(net(1,entry,t) for t in targets)/-net(1,entry,stop,True)
                     reason = "reward_or_structure"
-                    if entry<targets[0] and stop<entry and rr>=SWING_MIN_NET_RR:
+                    first_rr=net(1,entry,targets[0])/-net(1,entry,stop,True)
+                    guarded=report.get("trend",{}).get("preferred_direction")==1
+                    if guarded and entry<targets[0] and stop<entry and rr>=SWING_MIN_NET_RR and first_rr>=SWING_MIN_NET_RR:
                         notice = (f"[LBank BTCUSDT | 지지 회복 롱 후보] {datetime.fromtimestamp(minute,KST):%m-%d %H:%M KST}\n"
                                   f"관찰 {low:,.0f}~{high:,.0f} · 매도호가 {entry:,.1f} · 손절관찰 {stop:,.1f}\n"
                                   f"목표 47,700 / 47,880 / 48,060 · 균등분할 순손익비 {rr:.2f} · 자동주문 없음")
@@ -762,6 +767,23 @@ def recovery_watch(report, rows, path, sender):
         db.execute("INSERT OR REPLACE INTO recovery_watch VALUES('btc',?,?,?,?,?)",
                    (state,minute,low,high,extreme))
         LOG.info("BTC_RECOVERY_WATCH minute=%s zone=%s~%s state=%s reason=%s",minute,low,high,state,reason)
+
+
+def candidate_withdrawal(report, candidate):
+    """Only a previously delivered candidate can generate a withdrawal."""
+    if not candidate:
+        return None
+    d = candidate["direction"]
+    trend = report.get("trend", {})
+    if not trend.get("ready"):
+        return "trend_data_unavailable"
+    if d*(report["quote"]-candidate["stop"]) <= 0:
+        return "candidate_stop_breached"
+    if trend.get("preferred_direction") != d or trend.get("episode") != candidate["episode"]:
+        return trend.get("guard_reason") or "trend_direction_changed"
+    if report.get("blocked_swing_plan"):
+        return "nearest_barrier_rr_insufficient"
+    return None
 
 
 class Observer:
@@ -777,6 +799,9 @@ class Observer:
         self.trend_state=None
         self.trend_episode_sent=None
         self.trend_retry_after=0
+        self.active_notice=None
+        self.withdraw_retry_after=0
+        self.last_momentum_notice=0
         self.higher_cache={}
         self.higher_cache_stamp=None
         self.trend_state_path=self.path+".trend_v5_state.json"
@@ -787,6 +812,8 @@ class Observer:
             if isinstance(candidate,dict) and isinstance(candidate.get("stamp"),int) and 0<=time.time()-candidate["stamp"]<86400:
                 self.trend_state=candidate
                 self.trend_episode_sent=saved.get("sent")
+                self.active_notice=saved.get("active_notice")
+                self.last_momentum_notice=saved.get("last_momentum_notice",0)
         except (OSError,ValueError,TypeError,AttributeError):
             pass
 
@@ -794,7 +821,8 @@ class Observer:
         try:
             tmp=self.trend_state_path+".tmp"
             with open(tmp,"w",encoding="utf-8") as f:
-                json.dump({"trend":self.trend_state,"sent":self.trend_episode_sent},f,allow_nan=False)
+                json.dump({"trend":self.trend_state,"sent":self.trend_episode_sent,
+                           "active_notice":self.active_notice,"last_momentum_notice":self.last_momentum_notice},f,allow_nan=False)
             os.replace(tmp,self.trend_state_path)
         except (OSError,ValueError,TypeError):
             LOG.warning("TREND_STATE_PERSIST_FAILED")
@@ -828,7 +856,7 @@ class Observer:
             LOG.warning("SWING_ARCHIVE_READ_FAILED type=%s",type(exc).__name__)
         counts = [snap["intervals"][tf]["consecutive_latest_bars"] for tf in ("1m","5m","15m")]
         if notify:
-            candle_health(health_path, all(n>=limit for n,limit in zip(counts,(35,35,8))), now, self.sender)
+            candle_health(health_path, all(n>=limit for n,limit in zip(counts,(35,35,35))), now, self.sender)
         if recovered and now % 60 >= 15:
             LOG.info("SWING_ARCHIVE_RECOVERY verified_5m=%s consecutive=%s", recovered, counts)
         one=snap["intervals"]["1m"]
@@ -853,11 +881,51 @@ class Observer:
             return False
         report=analyse(snap,q,market,book,at,self.trend_state)
         trend=report.get("trend",{})
-        if trend.get("ready") and trend.get("stamp")!=(self.trend_state or {}).get("stamp"):
+        if trend.get("ready"):
+            prior=self.trend_state or {}
+            changed=any(trend.get(k)!=prior.get(k) for k in
+                        ("state_version","structural_state","preferred_direction","phase","guard_reason"))
             self.trend_state=trend
-            self.save_trend_state()
+            if changed:
+                self.save_trend_state()
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
+        reason=candidate_withdrawal(report,self.active_notice)
+        withdrawal_due=bool(reason and notify)
+        if withdrawal_due and at>=self.withdraw_retry_after:
+            self.withdraw_retry_after=at+60
+            labels={"trend_data_unavailable":"추세 자료 부족",
+                    "candidate_stop_breached":"후보 손절 관찰선 이탈",
+                    "trend_direction_changed":"기존 방향 또는 후보 변경",
+                    "sealed_minute_structure_breach":"완료 1분봉 구조 이탈",
+                    "quote_structure_breach":"현재가 구조 이탈",
+                    "opposing_closed_frames":"반대 시간봉 근거",
+                    "countertrend_not_confirmed":"상위 추세와 불일치",
+                    "nearest_barrier_rr_insufficient":"첫 장애물 손익비 미달"}
+            side="롱" if self.active_notice["direction"]==1 else "숏"
+            msg=(f"[LBank BTCUSDT | 기존 {side} 후보 철회] {datetime.fromtimestamp(at,KST):%m-%d %H:%M:%S} KST\n"
+                 f"{labels.get(reason,reason)} · 현재가 {q:,.1f}\n"
+                 "기존 관찰 후보 사용 중지 · 반대 진입 신호 아님 · 자동주문 없음")
+            try:
+                ack=bool(self.sender(msg))
+                LOG.info("TREND_WITHDRAWAL_DELIVERY episode=%s reason=%s acknowledged=%s",self.active_notice["episode"],reason,ack)
+                if ack:
+                    self.active_notice=None
+                    self.save_trend_state()
+            except Exception as exc:
+                LOG.warning("TREND_WITHDRAWAL_DELIVERY_FAILED type=%s",type(exc).__name__)
+        ev=self.trends.evaluate(report)
+        if ev:
+            LOG.info("TREND_MOMENTUM_EVENT minute=%s direction=%s delta=%s",minute,ev["direction"],ev["delta"])
+            if notify and not withdrawal_due and at-self.last_momentum_notice>=300:
+                try:
+                    ack=bool(self.sender(format_trend_event(report,ev)))
+                    LOG.info("TREND_MOMENTUM_DELIVERY minute=%s acknowledged=%s",minute,ack)
+                    if ack:
+                        self.last_momentum_notice=at
+                        self.save_trend_state()
+                except Exception as exc:
+                    LOG.warning("TREND_MOMENTUM_DELIVERY_FAILED type=%s",type(exc).__name__)
         try:
             self.pullback_study.evaluate(report,snap)
         except (KeyError, ValueError, TypeError, IndexError, ArithmeticError):
@@ -889,7 +957,7 @@ class Observer:
         LOG.info("MULTIHORIZON_TREND minute=%s phase=%s preferred=%s macro=%s invalidation=%s candidate=%s",
                  minute,trend.get("phase"),trend.get("preferred_direction"),trend.get("macro_direction"),
                  trend.get("invalidation"),bool(pick))
-        if pick and notify and pick["episode"] is not None and pick["episode"]!=self.trend_episode_sent and at>=self.trend_retry_after:
+        if pick and notify and not withdrawal_due and pick["episode"] is not None and pick["episode"]!=self.trend_episode_sent and at>=self.trend_retry_after:
             self.trend_retry_after=at+300
             try:
                 side="롱" if pick["direction"]==1 else "숏"
@@ -899,6 +967,7 @@ class Observer:
                 phase="추세 전환 형성" if trend["phase"]=="reversal_forming" else "추세 지속"
                 message=(f"[LBank BTCUSDT | 조건부 추세 스윙 후보] {datetime.fromtimestamp(at,KST):%m-%d %H:%M KST}\n"
                          f"{phase} · {side} · {macro}\n"
+                         f"첫 장애물까지 순R {pick['nearest_net_rr']:.2f} · 확장 목표는 조건부\n"
                          f"호가 {pick['entry']:,.1f} · 구조 손절 후보 {pick['stop']:,.1f}\n"
                          f"추세 무효화 {pick['trend_invalidation']:,.1f}\n"
                          f"확장 목표 {targets}\n"
@@ -908,6 +977,7 @@ class Observer:
                 LOG.info("MULTIHORIZON_SWING_DELIVERY minute=%s episode=%s acknowledged=%s",minute,pick["episode"],ack)
                 if ack:
                     self.trend_episode_sent=pick["episode"]
+                    self.active_notice={k:pick[k] for k in ("episode","direction","stop")}
                     self.save_trend_state()
             except Exception as exc:
                 LOG.warning("MULTIHORIZON_SWING_DELIVERY_FAILED type=%s",type(exc).__name__)

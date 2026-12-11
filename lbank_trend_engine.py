@@ -4,6 +4,7 @@ remains unknown. No private API, orders, leverage changes or formal signals.
 """
 import math
 import statistics
+from lbank_trend_guard import guard_trend, macro_reference
 
 MIN_NET_RR = 1.8
 
@@ -110,12 +111,13 @@ def frame_evidence(rows):
     return result
 
 
-def evaluate_trend(snap, previous=None):
+def _evaluate_structural_trend(snap, previous=None):
     f={k:frame_evidence(rows_for(snap,k)) for k in ("1m","3m","5m","15m","1h","4h")}
     a,b=f["5m"],f["15m"]
     macro_ready=all(f[k].get("cloud_ready") for k in ("1h","4h"))
     macro_score=sum(f[k]["score"]*w for k,w in (("1h",2),("4h",3)) if f[k].get("ready"))
     macro=direction(macro_score) if macro_ready else None
+    macro_constraint=macro_reference(f, macro_ready, macro)
     result={"frames":f,"macro_direction":macro,"macro_ready":macro_ready,
             "direction":0,"forming_direction":0,"preferred_direction":0,
             "phase":"insufficient_history","invalidation":None,"episode":None,"ready":False}
@@ -126,7 +128,7 @@ def evaluate_trend(snap, previous=None):
     if prev.get("stamp")==stamp and prev.get("ready"):
         # A forming 1m candle cannot flip an existing swing thesis.
         return dict(prev,frames=f,macro_direction=macro,macro_ready=macro_ready)
-    prev=prev if prev.get("stamp",0)<stamp else {}
+    prev=prev if 0 < stamp-prev.get("stamp",0) <= 300 else {}
     active=prev.get("direction",0)
     invalid=prev.get("invalidation")
     close=a["close"]
@@ -142,7 +144,7 @@ def evaluate_trend(snap, previous=None):
         if structure and reclaim and improving and (d*spread_slope>0 or
                 (adx_slope is not None and adx_slope<0)):
             early.append(d)
-        if (d*a["score"]>=(4 if macro==-d else 3) and d*b["score"]>=(3 if macro==-d else 1) and d*a["ema9_slope"]>0
+        if (d*a["score"]>=(4 if macro_constraint==-d else 3) and d*b["score"]>=(3 if macro_constraint==-d else 1) and d*a["ema9_slope"]>0
                 and d*a["macd_line_slope"]>0 and d*dm["spread"]>0):
             strong.append(d)
     early=early[0] if len(early)==1 else 0
@@ -198,6 +200,13 @@ def evaluate_trend(snap, previous=None):
     return dict(result,ready=True,stamp=stamp,direction=active,forming_direction=forming,
                 preferred_direction=preferred,phase=phase,invalidation=invalid,
                 episode=episode,opposite_evidence=strong if strong and strong!=preferred else 0)
+
+
+def evaluate_trend(snap, previous=None, quote=None):
+    previous = previous or {}
+    state = previous.get("structural_state", previous)
+    structural = _evaluate_structural_trend(snap, state)
+    return guard_trend(structural, quote)
 
 
 def derive_three_minute(snap):
@@ -288,6 +297,8 @@ def conditional_plan(report,snap,trend,net):
     levels=target_levels(snap,d,e)
     if not levels: return None
     nearest=levels[0][0]
+    near_t=(math.floor if d==1 else math.ceil)((nearest-d*e*.00015)*10)/10
+    nearest_rr=net(d,e,near_t)/loss
     chosen=[]
     for x,source in levels:
         if source.startswith("5m"): continue
@@ -311,6 +322,8 @@ def conditional_plan(report,snap,trend,net):
             "nearest_barrier":round(nearest,1),"protection_watch":round(nearest,1),
             "invalidation":s,"trend_invalidation":trend["invalidation"],
             "macro_ready":trend["macro_ready"],"macro_direction":trend["macro_direction"],"episode":trend["episode"],
-            "status":"conditional_swing_observation","triggered":True,
+            "nearest_net_rr":nearest_rr,"extension_net_rr":chosen[0]["net_rr"],
+            "status":"conditional_swing_observation" if d*(near_t-e)>0 and nearest_rr>=MIN_NET_RR
+                     else "blocked_by_nearest_barrier","triggered":True,
             "formal_entry":False,"orders":False,
             "conditional_on_barrier_breaks":True}

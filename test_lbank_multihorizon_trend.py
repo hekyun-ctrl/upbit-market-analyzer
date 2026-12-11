@@ -58,9 +58,12 @@ class TrendEngineTests(unittest.TestCase):
             self.assertEqual(first["macro_direction"],d)
             snap["intervals"]["1m"]=fixture(60,-d)
             second=evaluate_trend(snap,first)
-            self.assertEqual(second["direction"],d)
-            self.assertEqual(second["invalidation"],first["invalidation"])
-            self.assertEqual(second["episode"],first["episode"])
+            # Opposing synthetic 1m fixture crosses the structural level.
+            # Retire the thesis, never confirm the opposite direction from one minute.
+            self.assertEqual(second["direction"],0)
+            self.assertEqual(second["preferred_direction"],0)
+            self.assertEqual(second["phase"],"invalidated")
+            self.assertEqual(second["structural_state"]["preferred_direction"],0)
 
     def test_incomplete_macro_not_invented(self):
         snap={"intervals":{"5m":fixture(300),"15m":fixture(900),
