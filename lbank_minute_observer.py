@@ -546,12 +546,12 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
         with closing(sqlite3.connect(Path(native_path).resolve().as_uri()+"?mode=ro",uri=True,timeout=1)) as native:
             for row in native.execute("SELECT start,open,high,low,close,volume,turnover FROM native_bars WHERE period=300 AND quality='stream_closed' AND start>=? AND start<? ORDER BY start",(first,end)):
                 base[row[0]]=list(row)
-    if not audit_path.is_file():
-        return 0
-    with closing(sqlite3.connect(audit_path.resolve().as_uri() + "?mode=ro", uri=True)) as audit:
-        records = audit.execute("""SELECT start,payload FROM candle_checks
-            WHERE status IN ('matched','native_derived_missing') AND start>=? AND start<?""",
-            (first, end)).fetchall()
+    records=[]
+    if audit_path.is_file():
+        with closing(sqlite3.connect(audit_path.resolve().as_uri() + "?mode=ro", uri=True)) as audit:
+            records = audit.execute("""SELECT start,payload FROM candle_checks
+                WHERE status IN ('matched','native_derived_missing') AND start>=? AND start<?""",
+                (first, end)).fetchall()
     recovered = []
     from lbank_zb.candle_evidence import REFERENCE_ROUTES, EVIDENCE_GRACE
     routes = {url for url, _ in REFERENCE_ROUTES}
@@ -574,7 +574,7 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
             continue
         base[start] = [start, *values]
         recovered.append(start)
-    if recovered:
+    if recovered or (native_path and base):
         with closing(sqlite3.connect(":memory:")) as merged:
             merged.execute("CREATE TABLE native_bars(start,open,high,low,close,volume,turnover,period,quality)")
             merged.executemany("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,300,'stream_closed')", base.values())
