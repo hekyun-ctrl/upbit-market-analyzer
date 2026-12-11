@@ -4,9 +4,9 @@ import math
 from dataclasses import dataclass
 
 
-def crossed_completed_level(state, route, previous_quote):
-    """Return a breakout setup on a quote crossing established candle levels."""
-    if previous_quote is None or not route or not route.get("ready"):
+def completed_breakout_watch(state, route):
+    """Identify a breakout level from completed candles before a quote crosses it."""
+    if not route or not route.get("ready"):
         return None
     if route.get("regime") not in ("impulse", "trend_pause"):
         return None
@@ -34,10 +34,21 @@ def crossed_completed_level(state, route, previous_quote):
     levels.extend(bar[field] for bar in state["minute_bars"][-4:]
                   if bar["start"] >= five["start"] + 300)
     level = (max if direction == 1 else min)(levels)
+    return {"strategy": "breakout", "direction": direction, "level": level}
+
+
+def crossed_completed_level(state, route, previous_quote):
+    """Return the existing breakout setup only on a quote crossing."""
+    if previous_quote is None:
+        return None
+    watch = completed_breakout_watch(state, route)
+    if watch is None:
+        return None
+    direction, level = watch["direction"], watch["level"]
     quote = state["quote"]
     if not (direction * (previous_quote - level) <= 0 < direction * (quote - level)):
         return None
-    return {"strategy": "breakout", "direction": direction, "level": level}
+    return watch
 
 
 @dataclass(frozen=True)
