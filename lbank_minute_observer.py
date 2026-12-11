@@ -223,16 +223,19 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
     result.update(ready=True,reason="observation_only",legacy_regime=legacy_regime,
                   legacy_priority=list(result["priority"]),
                   legacy_qualified_priority=list(result["qualified_priority"]))
-    trend=evaluate_trend(snap,previous_trend)
+    trend=evaluate_trend(snap,previous_trend,quote=quote)
     result["trend"]=trend
     active=trend["direction"]
     preferred=trend["preferred_direction"]
     result["regime"]="bullish" if active==1 else "bearish" if active==-1 else "neutral"
-    result["priority"]=["C","D","A","B"] if preferred==1 else ["B","A","D","C"] if preferred==-1 else ["D","C","B","A"]
+    observed=preferred or trend.get("short_term_direction",0)
+    result["priority"]=["C","D","A","B"] if observed==1 else ["B","A","D","C"] if observed==-1 else result["legacy_priority"]
     result["plans"]=sorted(result["plans"],key=lambda p:result["priority"].index(p["type"]))
     # Old scalp plans remain diagnostic for comparison.
     result["qualified_priority"]=[]
-    result["swing_plan"]=conditional_plan(result,snap,trend,net)
+    pick=conditional_plan(result,snap,trend,net)
+    result["blocked_swing_plan"]=pick if pick and pick["status"]=="blocked_by_nearest_barrier" else None
+    result["swing_plan"]=None if result["blocked_swing_plan"] else pick
     if not trend["macro_ready"]:
         result["missing"].append("full_higher_timeframe_trend")
     return result
@@ -853,9 +856,13 @@ class Observer:
             return False
         report=analyse(snap,q,market,book,at,self.trend_state)
         trend=report.get("trend",{})
-        if trend.get("ready") and trend.get("stamp")!=(self.trend_state or {}).get("stamp"):
+        if trend.get("ready"):
+            prior=self.trend_state or {}
+            changed=any(trend.get(k)!=prior.get(k) for k in
+                        ("state_version","structural_state","preferred_direction","phase","guard_reason"))
             self.trend_state=trend
-            self.save_trend_state()
+            if changed:
+                self.save_trend_state()
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
         try:
@@ -899,6 +906,7 @@ class Observer:
                 phase="추세 전환 형성" if trend["phase"]=="reversal_forming" else "추세 지속"
                 message=(f"[LBank BTCUSDT | 조건부 추세 스윙 후보] {datetime.fromtimestamp(at,KST):%m-%d %H:%M KST}\n"
                          f"{phase} · {side} · {macro}\n"
+                         f"첫 장애물까지 순R {pick['nearest_net_rr']:.2f} · 확장 목표는 조건부\n"
                          f"호가 {pick['entry']:,.1f} · 구조 손절 후보 {pick['stop']:,.1f}\n"
                          f"추세 무효화 {pick['trend_invalidation']:,.1f}\n"
                          f"확장 목표 {targets}\n"
