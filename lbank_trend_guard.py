@@ -127,6 +127,7 @@ def apply_center_guard(result, previous=None):
     """Keep timing observations and central swing eligibility distinct."""
     center = center_trend(result.get("frames", {}), previous)
     timing = result.get("preferred_direction", 0)
+    timing_phase = result.get("phase")
     reason = None
     if timing and timing != center["direction"]:
         reason = "center_countertrend" if center["direction"] else "center_unconfirmed"
@@ -137,5 +138,5 @@ def apply_center_guard(result, previous=None):
                   center_direction=center["direction"],
                   center_reference_direction=center["anchor"],
                   center_phase=center["phase"], timing_direction=timing,
-                  center_guard_reason=reason)
+                  timing_phase=timing_phase, center_guard_reason=reason)
     return result
