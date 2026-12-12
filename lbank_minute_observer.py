@@ -11,6 +11,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 
+from lbank_setup_audit import missing_blocks, track
 from lbank_market_read import snapshot, PERIODS, read_bars
 from lbank_native_entry import wilder_rsi_series
 from lbank_orderbook_shadow import extract_features
@@ -578,8 +579,21 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
         with closing(sqlite3.connect(":memory:")) as merged:
             merged.execute("CREATE TABLE native_bars(start,open,high,low,close,volume,turnover,period,quality)")
             merged.executemany("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,300,'stream_closed')", base.values())
+            filled = 0
             for name in (("5m","15m","1h","4h") if native_path else ("5m","15m")):
                 previous = frames[name]
+                if name == "1h" and native_path:
+                    # Fill only historical holes for 1h/4h. Keep audited 5m/15m unchanged.
+                    try:
+                        uri = Path(native_path).resolve().as_uri() + "?mode=ro"
+                        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as source:
+                            extra = list(missing_blocks(source, base, first, end))
+                        if extra:
+                            merged.executemany("INSERT INTO native_bars VALUES(?,?,?,?,?,?,?,300,'stream_closed')", extra)
+                            filled = len(extra)
+                            LOG.info("V6_HIGHER_RECOVERY native_minute_blocks=%s", filled)
+                    except sqlite3.Error:
+                        LOG.exception("V6_HIGHER_RECOVERY_UNAVAILABLE")
                 rebuilt = read_bars(merged, PERIODS[name], now)
                 # Preserve older 15m history outside the 5m snapshot window.
                 rows = {r[0]:r for r in previous["bars"]}
@@ -591,7 +605,7 @@ def repair_swing_frames(snap, audit_path, now, native_path=None):
                         break
                     count += 1
                 previous.update(bars=bars, consecutive_latest_bars=count, bar_count=len(bars),
-                                missing_in_requested_window=250-len(bars), source="lbank_native_and_audited_5m")
+                                missing_in_requested_window=250-len(bars), source="lbank_native_and_audited_5m" if not filled else "lbank_native_minutes_and_audited_5m")
                 if count:
                     previous.update(status="fresh", last_close_epoch=rebuilt["expected_close_epoch"],
                                     age_seconds=int(now)-rebuilt["expected_close_epoch"])
@@ -938,6 +952,12 @@ class Observer:
                 recovery_watch(report, rows, self.path+".recovery.sqlite3", self.sender)
             except (sqlite3.Error, ValueError, OSError) as exc:
                 LOG.warning("BTC_RECOVERY_WATCH_ERROR type=%s", type(exc).__name__)
+        try:
+            track(self.path + ".setup_audit.sqlite3", report, rows[-1], net)
+            LOG.info("V6_SETUP_AUDIT minute=%s reason=%s", minute,
+                     (report.get("setup_audit") or {}).get("reason", "unavailable"))
+        except (sqlite3.Error, ValueError, TypeError, KeyError, IndexError):
+            LOG.exception("V6_SETUP_AUDIT_UNAVAILABLE")
         baseline = swings
         swings = [p for p in baseline if response_room(p,rows)]
         LOG.info("SWING_RESPONSE_ROOM minute=%s baseline=%s passed=%s",minute,len(baseline),len(swings))

@@ -261,20 +261,27 @@ def target_levels(snap, d, entry):
 
 def conditional_plan(report,snap,trend,net):
     """Risk-screened swing observation. Never an execution signal."""
+    audit = {}
+    report["setup_audit"] = audit
+
+    def reject(reason):
+        audit["reason"] = reason
+        return None
+
     d=trend.get("preferred_direction",0)
     if not d or not trend.get("ready") or not report.get("ready"):
-        return None
+        return reject("direction_or_data")
     if trend["phase"] not in ("confirmed","reversal_forming"):
-        return None
+        return reject("phase")
     depth=report.get("depth") or {}
     e=depth.get("ask" if d==1 else "bid")
-    if not e or not math.isfinite(e) or e<=0: return None
+    if not e or not math.isfinite(e) or e<=0: return reject("quote")
     one=rows_for(snap,"1m"); five=rows_for(snap,"5m")
-    if len(one)<5 or len(five)<5: return None
+    if len(one)<5 or len(five)<5: return reject("history")
     atr1=report["frames"]["1m"].get("atr14")
     atr5=report["frames"]["5m"].get("atr14")
-    if not atr1 or not atr5: return None
-    if abs(e-report["quote"])>max(atr1,.0005*e): return None
+    if not atr1 or not atr5: return reject("atr")
+    if abs(e-report["quote"])>max(atr1,.0005*e): return reject("quote_distance")
     base=trend["frames"]["5m"]
     # A closed 5m reclaim or a completed 1m continuation is required;
     # an old observation may not be chased at a much worse quote.
@@ -282,10 +289,10 @@ def conditional_plan(report,snap,trend,net):
     watch=(max(r[2] for r in prior) if d==1 else min(r[3] for r in prior))
     continuation=d*(last[4]-watch)>0 and d*(e-watch)>0
     reclaim=base["reclaim_up"] if d==1 else base["reclaim_down"]
-    if not continuation and not (reclaim and d*(e-five[-1][4])>=-atr1
-            and abs(e-five[-1][4])<=atr5):
-        return None
-    if abs(e-last[4])>atr1: return None
+    audit["trigger"] = "continuation" if continuation else "reclaim" if reclaim else "none"
+    missing_trigger = not continuation and not (reclaim and d*(e-five[-1][4])>=-atr1
+            and abs(e-five[-1][4])<=atr5)
+    if abs(e-last[4])>atr1: return reject("late_quote")
     # Use the recent five-minute structural pivot; keep the existing
     # 0.6% price-risk ceiling and all fee/slippage/funding assumptions.
     floor=max(2*atr1,atr5,e*.0005)
@@ -293,12 +300,16 @@ def conditional_plan(report,snap,trend,net):
     raw=min(local-e*.0002,e-floor) if d==1 else max(local+e*.0002,e+floor)
     s=(math.floor if d==1 else math.ceil)(raw*10)/10
     loss=-net(d,e,s,True)
-    if not (0<d*(e-s)<=e*.006 and loss>0): return None
+    audit.update(direction=d, entry=e, stop=s, episode=trend.get("episode"))
+    if missing_trigger:
+        return reject("trigger")
+    if not (0<d*(e-s)<=e*.006 and loss>0): return reject("stop_width")
     levels=target_levels(snap,d,e)
-    if not levels: return None
+    if not levels: return reject("no_levels")
     nearest=levels[0][0]
     near_t=(math.floor if d==1 else math.ceil)((nearest-d*e*.00015)*10)/10
     nearest_rr=net(d,e,near_t)/loss
+    audit.update(first_barrier=nearest, nearest_rr=round(nearest_rr, 4))
     chosen=[]
     for x,source in levels:
         if source.startswith("5m"): continue
@@ -308,7 +319,9 @@ def conditional_plan(report,snap,trend,net):
         if chosen and d*(t-chosen[-1]["price"])<max(atr5*.75,e*.002): continue
         chosen.append({"price":t,"net_rr":rr,"source":source})
         if len(chosen)==3: break
-    if not chosen: return None
+    if not chosen: return reject("no_eligible_target")
+    audit["target"] = chosen[0]["price"]
+    audit["reason"] = "eligible" if nearest_rr >= MIN_NET_RR else "first_barrier"
     obstacles=[]
     for x,source in levels:
         if d*(x-chosen[0]["price"])>=0: break
