@@ -235,6 +235,17 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
     # Old scalp plans remain diagnostic for comparison.
     result["qualified_priority"]=[]
     pick=conditional_plan(result,snap,trend,net)
+    if trend.get("center_guard_reason") and trend.get("timing_direction"):
+        # Keep evaluating suppressed timing opportunities as audit samples.
+        # They must never become swing_plan or notification candidates.
+        shadow_trend=dict(trend,preferred_direction=trend["timing_direction"],
+                          phase=trend["timing_phase"])
+        shadow=conditional_plan(result,snap,shadow_trend,net)
+        result["center_shadow_plan"]=dict(shadow, status="center_shadow_only") if shadow else None
+        audit=result.setdefault("setup_audit",{})
+        audit["timing_reason"]=audit.get("reason")
+        audit["reason"]=trend["center_guard_reason"]
+        pick=None
     result["blocked_swing_plan"]=pick if pick and pick["status"]=="blocked_by_nearest_barrier" else None
     result["swing_plan"]=None if result["blocked_swing_plan"] else pick
     if not trend["macro_ready"]:
