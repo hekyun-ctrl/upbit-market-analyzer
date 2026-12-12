@@ -4,7 +4,7 @@ remains unknown. No private API, orders, leverage changes or formal signals.
 """
 import math
 import statistics
-from lbank_trend_guard import guard_trend, macro_reference
+from lbank_trend_guard import guard_trend, macro_reference, apply_center_guard
 
 MIN_NET_RR = 1.8
 
@@ -206,7 +206,7 @@ def evaluate_trend(snap, previous=None, quote=None):
     previous = previous or {}
     state = previous.get("structural_state", previous)
     structural = _evaluate_structural_trend(snap, state)
-    return guard_trend(structural, quote)
+    return apply_center_guard(guard_trend(structural, quote), previous)
 
 
 def derive_three_minute(snap):

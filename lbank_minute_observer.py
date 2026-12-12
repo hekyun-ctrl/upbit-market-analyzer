@@ -20,7 +20,7 @@ from lbank_zb.public import PublicClient
 from lbank_trend_engine import evaluate_trend, derive_three_minute, conditional_plan, MIN_NET_RR
 
 LOG = logging.getLogger("lbank_minute_observer")
-POLICY = "minute_observer_v6_guarded_trend"
+POLICY = "minute_observer_v7_center_and_timing"
 FEE, SLIP, FUNDING = .0006, .0002, .0001
 KST = timezone(timedelta(hours=9))
 
@@ -226,15 +226,27 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
                   legacy_qualified_priority=list(result["qualified_priority"]))
     trend=evaluate_trend(snap,previous_trend,quote=quote)
     result["trend"]=trend
-    active=trend["direction"]
-    preferred=trend["preferred_direction"]
-    result["regime"]="bullish" if active==1 else "bearish" if active==-1 else "neutral"
-    observed=preferred or trend.get("short_term_direction",0)
-    result["priority"]=["C","D","A","B"] if observed==1 else ["B","A","D","C"] if observed==-1 else result["legacy_priority"]
+    center=trend["center_direction"]
+    timing=trend["timing_direction"] or trend.get("short_term_direction",0)
+    result["regime"]="bullish" if center==1 else "bearish" if center==-1 else "neutral"
+    result["priority_kind"]="center_observation" if center else "diagnostic_only"
+    result["timing_priority"]=["C","D","A","B"] if timing==1 else ["B","A","D","C"] if timing==-1 else []
+    result["priority"]=["C","D","A","B"] if center==1 else ["B","A","D","C"] if center==-1 else ["A","B","C","D"]
     result["plans"]=sorted(result["plans"],key=lambda p:result["priority"].index(p["type"]))
     # Old scalp plans remain diagnostic for comparison.
     result["qualified_priority"]=[]
     pick=conditional_plan(result,snap,trend,net)
+    if trend.get("center_guard_reason") and trend.get("timing_direction"):
+        # Keep evaluating suppressed timing opportunities as audit samples.
+        # They must never become swing_plan or notification candidates.
+        shadow_trend=dict(trend,preferred_direction=trend["timing_direction"],
+                          phase=trend["timing_phase"])
+        shadow=conditional_plan(result,snap,shadow_trend,net)
+        result["center_shadow_plan"]=dict(shadow, status="center_shadow_only") if shadow else None
+        audit=result.setdefault("setup_audit",{})
+        audit["timing_reason"]=audit.get("reason")
+        audit["reason"]=trend["center_guard_reason"]
+        pick=None
     result["blocked_swing_plan"]=pick if pick and pick["status"]=="blocked_by_nearest_barrier" else None
     result["swing_plan"]=None if result["blocked_swing_plan"] else pick
     if not trend["macro_ready"]:
@@ -247,8 +259,14 @@ def format_notice(r):
     qualified=r.get("qualified_priority",[])
     lines=["[LBank BTCUSDT | 1분 관찰 · 진입 미확정]",at+" KST",
            f'최근 체결가 {r["quote"]:,.1f}',
-           "관찰 우선순위: "+"/".join(r["priority"]),
+           ("관찰 우선순위: "+"/".join(r["priority"]) if r.get("priority_kind")!="diagnostic_only"
+            else "중심 추세 미확정 · A/B/C/D 진단용 가격만 표시"),
            "현재 진입 검토 가능 후보: "+("/".join(qualified) if qualified else "없음 · 진입 보류")]
+    trend=r.get("trend",{})
+    if "center_direction" in trend:
+        side={-1:"숏",0:"중립",1:"롱"}
+        lines.append("중심 추세: "+side[trend["center_direction"]]+
+                     " · 단기 관찰: "+side[trend["timing_direction"]])
     if r.get("mixed_timeframes"):
         lines.append("5분/15분 방향 충돌 · 반등과 추세 전환 구분 필요")
     if r.get("coverage"):
@@ -856,15 +874,21 @@ class Observer:
             bucket=int(now)//300*300
             extended=bucket!=self.higher_cache_stamp
             recovered = repair_swing_frames(snap,audit,now,self.path if extended else None)
+            # Keep the best verified history for the SAME sealed candle only.
+            # A newer expected close always requires fresh data.
+            for k in ("15m","1h","4h"):
+                current=snap["intervals"][k]
+                cached=self.higher_cache.get(k)
+                if (cached and cached.get("status")=="fresh"
+                        and cached["expected_close_epoch"]==current["expected_close_epoch"]
+                        and cached["consecutive_latest_bars"]>current["consecutive_latest_bars"]):
+                    current=snap["intervals"][k]=cached.copy()
+                if current.get("status")=="fresh":
+                    self.higher_cache[k]=current.copy()
+                else:
+                    self.higher_cache.pop(k,None)
             if extended:
-                self.higher_cache={k:snap["intervals"][k].copy() for k in ("1h","4h")}
                 self.higher_cache_stamp=bucket
-            else:
-                for k,cached in self.higher_cache.items():
-                    current=snap["intervals"][k]
-                    if (cached["expected_close_epoch"]==current["expected_close_epoch"]
-                            and cached["consecutive_latest_bars"]>current["consecutive_latest_bars"]):
-                        snap["intervals"][k]=cached.copy()
         except sqlite3.Error as exc:
             recovered = 0
             LOG.warning("SWING_ARCHIVE_READ_FAILED type=%s",type(exc).__name__)
@@ -898,7 +922,7 @@ class Observer:
         if trend.get("ready"):
             prior=self.trend_state or {}
             changed=any(trend.get(k)!=prior.get(k) for k in
-                        ("state_version","structural_state","preferred_direction","phase","guard_reason"))
+                        ("state_version","structural_state","center_state","preferred_direction","phase","guard_reason"))
             self.trend_state=trend
             if changed:
                 self.save_trend_state()
@@ -915,6 +939,8 @@ class Observer:
                     "quote_structure_breach":"현재가 구조 이탈",
                     "opposing_closed_frames":"반대 시간봉 근거",
                     "countertrend_not_confirmed":"상위 추세와 불일치",
+                    "center_countertrend":"중심 추세와 반대 방향",
+                    "center_unconfirmed":"중심 추세 미확정",
                     "nearest_barrier_rr_insufficient":"첫 장애물 손익비 미달"}
             side="롱" if self.active_notice["direction"]==1 else "숏"
             msg=(f"[LBank BTCUSDT | 기존 {side} 후보 철회] {datetime.fromtimestamp(at,KST):%m-%d %H:%M:%S} KST\n"
@@ -974,9 +1000,10 @@ class Observer:
         # The old strategy remains in logs, not competing notifications.
         LOG.info("SWING_PICK_EVALUATED minute=%s qualified=%s event=False min_net_rr=%s delivery=legacy_log_only",minute,len(swings),SWING_MIN_NET_RR)
         pick=report.get("swing_plan")
-        LOG.info("MULTIHORIZON_TREND minute=%s phase=%s preferred=%s macro=%s invalidation=%s candidate=%s",
+        LOG.info("MULTIHORIZON_TREND minute=%s phase=%s preferred=%s macro=%s invalidation=%s candidate=%s center=%s timing=%s center_phase=%s",
                  minute,trend.get("phase"),trend.get("preferred_direction"),trend.get("macro_direction"),
-                 trend.get("invalidation"),bool(pick))
+                 trend.get("invalidation"),bool(pick),trend.get("center_direction"),
+                 trend.get("timing_direction"),trend.get("center_phase"))
         if pick and notify and not withdrawal_due and pick["episode"] is not None and pick["episode"]!=self.trend_episode_sent and at>=self.trend_retry_after:
             self.trend_retry_after=at+300
             try:
