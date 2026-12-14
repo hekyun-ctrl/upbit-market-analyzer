@@ -46,3 +46,8 @@ class History(unittest.TestCase):
             return [dict(timestamp=r[0]*1000,open=100,close=100,high=150,low=50) for r in self.rows if not until or r[0]<until][-n:]
         with patch.object(h,"page",page),patch.object(h.time,"sleep"):
             self.assertEqual(len(h.collect("linear","1h",2160,self.rows[-1][0]+3600)),2160)
+
+    def test_partial_page_keeps_tail(self):
+        r=dict(timestamp=1700000000000,open=10,close=11,high=11,low=9)
+        with patch.object(h,"page",side_effect=[[r],[]]),patch.object(h.time,"sleep"):
+            self.assertEqual(len(h.collect("linear","4h",550,1700014400)),1)

@@ -51,10 +51,17 @@ def collect(category,tf,need,now,old=()):
     step=PERIOD[tf]
     data={r[0]:r for r in old}
     until=None
-    for i in range(6):
-        n=min(1000,need+1 if not old or i else 12)
+    tail=[]
+    for i in range(14):
+        n=min(1000 if (category,tf) in (("spot","4h"),("linear","1d")) else 200,need+1 if not old or i else 12)
         raw=page(category,tf,n,until)
-        part=normalize(raw,step,now)
+        if not raw and not i:
+            raw=page(category,tf,n,now//step*step)
+        try:
+            part=normalize(raw,step,now)
+        except ValueError:
+            if tail: break
+            raise
         if not part: break
         data.update(part)
         end=max(data)
@@ -65,7 +72,7 @@ def collect(category,tf,need,now,old=()):
         if len(tail)>=need or (until and tail[-1][0]>=until): break
         until=tail[-1][0]
         time.sleep(.22)
-    if not data or not part: raise ValueError("empty")
+    if not tail: raise ValueError("empty")
     return tail[::-1]
 
 
@@ -96,8 +103,8 @@ def profile(rows,days,step,width=WIDTH):
 
 def refresh(now):
     series=dict(CACHE.get("series",{}))
-    for cat,tf,n in [("linear","4h",550),("linear","1d",250),("linear","1h",2160),("spot","1h",2160),("spot","4h",540)]:
-        if cat=="spot" and usable(series,now): break
+    for cat,tf,n in [("linear","4h",550),("linear","1d",250),("linear","1h",2160),("spot","4h",540),("spot","1h",2160)]:
+        if cat=="spot" and usable({k:v for k,v in series.items() if k[0]=="linear"},now): break
         key=(cat,tf)
         if current(series,key,now) and len(series[key])>=n: continue
         try:
@@ -170,10 +177,12 @@ def assess(report,snap):
     levels=set()
     for tf in ("4h","1d"):
         key=("linear",tf)
+        if tf=="4h" and len(series.get(key,()))<78 and current(series,("spot",tf),now):
+            key=("spot",tf)
         if not current(series,key,now): continue
         bars=series[key]
         f=frame_evidence(bars)
-        out["mark"][tf]=dict(count=len(bars),through=bars[-1][0]+PERIOD[tf],close=bars[-1][4],
+        out["mark"][tf]=dict(source=key[0],count=len(bars),through=bars[-1][0]+PERIOD[tf],close=bars[-1][4],
             score=f.get("score"),votes=f.get("votes"),adx=f.get("dmi",{}).get("adx"),
             ema21=f.get("ema21"),cloud=f.get("cloud_ready",False))
         for i in range(2,len(bars)-2):
@@ -225,7 +234,7 @@ def context(result):
     if not result:return ""
     parts=[]
     if result.get("mark"):
-        parts.append("표시가 추세 "+ " / ".join(k+" "+str(v["score"]) for k,v in result["mark"].items()))
+        parts.append("추세 "+ " / ".join(("현물 " if v["source"]=="spot" else "표시가 ")+k+" "+str(v["score"]) for k,v in result["mark"].items()))
     p=result.get("profiles",{}).get(7)
     if p:parts.append(("현물" if p["source"][0]=="spot" else "선물")+" 7일 추정 POC %d~%d"%tuple(p["POC"]))
     if not parts:return ""
