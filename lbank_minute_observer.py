@@ -2,6 +2,7 @@
 import json
 import logging
 import lbank_move_alert as move
+import lbank_fast_watch as fast
 import lbank_history as history
 import math
 import os
@@ -972,6 +973,11 @@ class Observer:
                 moved=move.dispatch(self,report,MIN_NET_RR,datetime.fromtimestamp(at,KST).strftime("%H:%M"))
             except Exception as exc:
                 LOG.warning("MOVE_ERROR type=%s",type(exc).__name__)
+        if notify and self.motion_enabled and not moved and not withdrawal_due and not report.get("swing_plan"):
+            try:
+                moved=fast.watch(self,report,snap["intervals"]["1m"]["bars"])
+            except Exception as exc:
+                LOG.warning("EARLY300_ERROR type=%s",type(exc).__name__)
         ev=self.trends.evaluate(report)
         if ev:
             LOG.info("TREND_MOMENTUM_EVENT minute=%s direction=%s delta=%s",minute,ev["direction"],ev["delta"])
@@ -1075,5 +1081,6 @@ class Observer:
 def start_minute_observer():
     if os.getenv("LBANK_MINUTE_OBSERVER_ENABLED","true").lower()!="true":
         return
+    LOG.info("EARLY300_ROUTE private_match=%s",fast.route())
     history.start()
     threading.Thread(target=Observer().run,name="lbank-minute-observer",daemon=True).start()
