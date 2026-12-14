@@ -51,3 +51,9 @@ class History(unittest.TestCase):
         r=dict(timestamp=1700000000000,open=10,close=11,high=11,low=9)
         with patch.object(h,"page",side_effect=[[r],[]]),patch.object(h.time,"sleep"):
             self.assertEqual(len(h.collect("linear","4h",550,1700014400)),1)
+
+    def test_history_without_minute(self):
+        data=dict(status="fresh",consecutive_latest_bars=100,bars=self.rows[-100:])
+        with patch.object(h,"CACHE",{}):
+            v=h.assess(dict(at=1700000000,quote=100,frames={k:dict(atr14=10) for k in ("5m","15m")}),dict(intervals={"5m":data,"15m":data}))
+        self.assertEqual(v["pressure_of_7"],0)

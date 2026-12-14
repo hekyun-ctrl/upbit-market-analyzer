@@ -171,7 +171,12 @@ def zone(j,w=WIDTH):
 
 
 def assess(report,snap):
-    now=report["at"];q=report["quote"];trend=report["trend"]["frames"]
+    now=report["at"];q=report["quote"];trend=dict((report.get("trend") or {}).get("frames",{}))
+    for tf in ("5m","15m"):
+        if tf not in trend:
+            item=snap["intervals"][tf]
+            n=item.get("consecutive_latest_bars",0) if item.get("status")=="fresh" else 0
+            trend[tf]=frame_evidence(item["bars"][-n:]) if n else {}
     out={"mark":{},"profiles":{},"extensions":{}}
     series=CACHE.get("series",{})
     levels=set()

@@ -934,7 +934,7 @@ class Observer:
                 self.save_trend_state()
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
-        if os.getenv("LBANK_HISTORY_V3")=="true" and report.get("ready"):
+        if os.getenv("LBANK_HISTORY_V3")=="true" and report.get("frames"):
             try:
                 report["history"]=history.assess(report,snap)
                 LOG.info("BTC_HISTORY_ANALYSIS %s",json.dumps(report["history"],allow_nan=False,separators=(",",":")))
