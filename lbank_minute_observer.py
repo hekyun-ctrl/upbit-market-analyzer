@@ -3,6 +3,7 @@ import json
 import logging
 import lbank_move_alert as move
 import lbank_fast_watch as fast
+import lbank_follow as follow
 import lbank_history as history
 import math
 import os
@@ -415,13 +416,14 @@ def format_trend_event(report,event):
     d=event["direction"]
     trend=report.get("regime")
     kind=("급반등" if trend=="bearish" else "상승 가속") if d==1 else ("급락 전환" if trend=="bullish" else "하락 가속")
-    lines=["[LBank BTCUSDT | 주요 추세 변화 · 진입 신호 아님]",at+" KST",
+    note=follow.hint(report,d) if "frames" in report and "15m" in report["frames"] else "진입 신호 아님"
+    lines=[f"[BTC {follow.label(d)} | {note}]",at+" KST",
            f'{kind} 포착 | 최근 체결가 {report["quote"]:,.1f}',
            f'{event["minutes"]}분 완료봉 변화 {event["delta"]:+,.1f} USDT ({event["pct"]:+.2f}%)']
     p=next((p for p in report.get("plans",[]) if p["type"]==("C" if d==1 else "B")),None)
     if p:
         lines.append(f'{p["type"]}형 참고 관찰선 {p["watch"]:,.1f} (진입가 아님)')
-    lines.append("정식 진입 미확정 · 순손익비·손절·목표 별도 검증 필요 · 자동주문 없음")
+    lines.append("조건 충족 시 별도 알림 · 자동주문 없음")
     return "\n".join(lines)
 
 
@@ -994,6 +996,11 @@ class Observer:
                         self.save_trend_state()
                 except Exception as exc:
                     LOG.warning("TREND_MOMENTUM_DELIVERY_FAILED type=%s",type(exc).__name__)
+        if notify and self.motion_enabled:
+            try:
+                follow.update(self,report)
+            except Exception as exc:
+                LOG.warning("FOLLOW300_ERROR type=%s",type(exc).__name__)
         try:
             self.pullback_study.evaluate(report,snap)
         except (KeyError, ValueError, TypeError, IndexError, ArithmeticError):

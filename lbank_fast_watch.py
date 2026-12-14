@@ -1,5 +1,6 @@
 """Early movement notification only. No execution or trade approval."""
 import logging
+import lbank_follow as follow
 import math
 import os
 from datetime import datetime, timezone, timedelta
@@ -51,10 +52,10 @@ def watch(observer,report,rows):
     ref="고점" if d==1 else "저점"
     center=(report.get("trend") or {}).get("center_direction")
     bias={1:"상승",-1:"하락"}.get(center,"미확정")
-    msg=(f"[BTC {side} 초기 감지 | 매매 신호 아님] {datetime.fromtimestamp(now,KST):%H:%M:%S} KST\n"
+    msg=(f"[BTC {side} 초기 감지 | {follow.hint(report,d)}] {datetime.fromtimestamp(now,KST):%H:%M:%S} KST\n"
          f"현재 {q:,.1f} · 1분 EMA21·VWAP 동시 통과 · 중기 {bias}\n"
          f"15분봉 구간 {ref} {target:,.1f}까지 {abs(target-q):,.0f}달러 · 기준선 {level:,.1f}\n"
-         "과거 가격까지의 거리이며 도달·순손익비 미확인")
+         "과거 가격까지의 거리 · 조건 충족 시 별도 알림")
     s["early_any"]=now
     observer.save_trend_state()
     ack=observer.sender(msg)

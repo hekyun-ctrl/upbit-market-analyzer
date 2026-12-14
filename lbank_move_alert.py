@@ -117,7 +117,14 @@ def dispatch(observer,report,floor,stamp):
         return False
     state["attempt_"+key]=now
     from lbank_history import context
-    if not deliver(observer.sender,render(ev,report["quote"],stamp)+context(report.get("history"))):
+    import lbank_follow as follow
+    note=follow.hint(report,side)
+    message=render(ev,report["quote"],stamp)
+    if ev["kind"]=="setup":
+        message=f"[BTC {follow.label(side)} | {note}] {stamp} KST · 현재 {report['quote']:,.1f}"
+    else:
+        message+="\n"+follow.label(side)+" "+note
+    if not deliver(observer.sender,message+context(report.get("history"))):
         return True
     state[key]=now
     state["direction"]=side
