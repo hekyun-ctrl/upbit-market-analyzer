@@ -2,6 +2,7 @@
 import json
 import logging
 import lbank_move_alert as move
+import lbank_history as history
 import math
 import os
 import sqlite3
@@ -933,6 +934,12 @@ class Observer:
                 self.save_trend_state()
         self.last_minute=minute
         LOG.info("MINUTE_OBSERVER_REPORT %s",json.dumps(report,allow_nan=False,separators=(",",":")))
+        if os.getenv("LBANK_HISTORY_V3")=="true" and report.get("ready"):
+            try:
+                report["history"]=history.assess(report,snap)
+                LOG.info("BTC_HISTORY_ANALYSIS %s",json.dumps(report["history"],allow_nan=False,separators=(",",":")))
+            except Exception:
+                LOG.exception("BTC_HISTORY_ANALYSIS_ERROR")
         reason=candidate_withdrawal(report,self.active_notice)
         withdrawal_due=bool(reason and notify)
         if withdrawal_due and at>=self.withdraw_retry_after:
@@ -1035,7 +1042,7 @@ class Observer:
                          f"확장 목표 {targets}\n"
                          f"중간 저항/지지 {barriers}\n"
                          "중간 장애물 돌파 조건부 · 가격 변동 시 재평가 · 정식 진입 미확정 · 자동주문 없음")
-                ack=move.deliver(self.sender,message)
+                ack=move.deliver(self.sender,message+history.context(report.get("history")))
                 LOG.info("MULTIHORIZON_SWING_DELIVERY minute=%s episode=%s acknowledged=%s",minute,pick["episode"],ack)
                 if ack:
                     self.trend_episode_sent=pick["episode"]
@@ -1068,4 +1075,5 @@ class Observer:
 def start_minute_observer():
     if os.getenv("LBANK_MINUTE_OBSERVER_ENABLED","true").lower()!="true":
         return
+    history.start()
     threading.Thread(target=Observer().run,name="lbank-minute-observer",daemon=True).start()

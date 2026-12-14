@@ -116,7 +116,8 @@ def dispatch(observer,report,floor,stamp):
     if now-state.get("attempt_"+key,0)<60:
         return False
     state["attempt_"+key]=now
-    if not deliver(observer.sender,render(ev,report["quote"],stamp)):
+    from lbank_history import context
+    if not deliver(observer.sender,render(ev,report["quote"],stamp)+context(report.get("history"))):
         return True
     state[key]=now
     state["direction"]=side
