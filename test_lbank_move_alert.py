@@ -38,3 +38,10 @@ class Alerts(unittest.TestCase):
         self.r["trend"].update(center_direction=-1,preferred_direction=-1)
         for f in self.r["trend"]["frames"].values(): f["score"]=-3
         self.assertEqual(m.assess(self.r,1.5)[1],"qualified")
+    def test_early_reversal_is_risk_only(self):
+        for k,n in zip(("1m","3m","5m","15m"),(5,-2,-4,-5)):
+            self.r["trend"]["frames"][k]["score"]=n
+        self.r["plans"][0]["watch"]=997
+        self.assertEqual(m.assess(self.r,1.5)[0]["kind"],"risk")
+        self.r["frames"]["1m"]["volume_multiple"]=0.6
+        self.assertIsNone(m.assess(self.r,1.5)[0])

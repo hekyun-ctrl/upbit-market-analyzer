@@ -31,6 +31,11 @@ def assess(report, floor):
     def vote(k):
         z=tr.get("frames",{}).get(k,{})
         return (z.get("score") or 0)*d if z.get("ready") else 0
+    # Risk-only: a violent break can precede the next closed 3m bar.
+    if (vote("1m")>=4 and vote("15m")<=-3 and vote("5m")<=-2
+            and (one.get("volume_multiple") or 0)>=1.25
+            and min(d*(q-level),d*(one["close"]-level))>=one["atr14"]):
+        return dict(kind="risk",d=d,level=level),"early_opposite_break"
     if vote("1m")<2 or vote("3m")<1:
         return None,"timing"
     book=report.get("depth") or {}
@@ -91,7 +96,9 @@ def dispatch(observer,report,floor,stamp):
     ev,reason=assess(report,floor)
     now=report["at"]
     LOG.info("MOVE_EVAL at=%s reason=%s min_rr=%s",now,reason,floor)
-    if not ev or observer.active_notice or report.get("swing_plan"):
+    if not ev or report.get("swing_plan"):
+        return False
+    if observer.active_notice and (ev["kind"]!="risk" or observer.active_notice.get("direction")==ev["d"]):
         return False
     state=observer.last_move
     side=ev["d"]
@@ -100,6 +107,9 @@ def dispatch(observer,report,floor,stamp):
         return False
     if ev["kind"]=="risk" and state.get("direction")==side and now-observer.last_momentum_notice<300:
         return False
+    if now-state.get("attempt_"+key,0)<60:
+        return False
+    state["attempt_"+key]=now
     if not deliver(observer.sender,render(ev,report["quote"],stamp)):
         return True
     state[key]=now
