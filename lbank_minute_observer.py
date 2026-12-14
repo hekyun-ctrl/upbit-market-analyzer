@@ -1,6 +1,7 @@
 """Read-only BTC perpetual observation. No orders or formal signal permissions."""
 import json
 import logging
+import lbank_move_alert as move
 import math
 import os
 import sqlite3
@@ -834,12 +835,16 @@ class Observer:
         self.active_notice=None
         self.withdraw_retry_after=0
         self.last_momentum_notice=0
+        self.last_move={}
+        self.motion_enabled=os.getenv("LBANK_MOVE_ALERTS")=="true"
+        LOG.info("MOVE_CONFIG enabled=%s min_rr=%s push=%s",self.motion_enabled,MIN_NET_RR,bool(os.getenv("PUSHOVER_USER_KEY") and os.getenv("PUSHOVER_APP_TOKEN")))
         self.higher_cache={}
         self.higher_cache_stamp=None
         self.trend_state_path=self.path+".trend_v5_state.json"
         try:
             with open(self.trend_state_path,encoding="utf-8") as f:
                 saved=json.load(f)
+            self.last_move=saved.get("last_move") or {}
             candidate=saved.get("trend")
             if isinstance(candidate,dict) and isinstance(candidate.get("stamp"),int) and 0<=time.time()-candidate["stamp"]<86400:
                 self.trend_state=candidate
@@ -853,7 +858,7 @@ class Observer:
         try:
             tmp=self.trend_state_path+".tmp"
             with open(tmp,"w",encoding="utf-8") as f:
-                json.dump({"trend":self.trend_state,"sent":self.trend_episode_sent,
+                json.dump({"last_move":self.last_move,"trend":self.trend_state,"sent":self.trend_episode_sent,
                            "active_notice":self.active_notice,"last_momentum_notice":self.last_momentum_notice},f,allow_nan=False)
             os.replace(tmp,self.trend_state_path)
         except (OSError,ValueError,TypeError):
@@ -947,21 +952,31 @@ class Observer:
                  f"{labels.get(reason,reason)} · 현재가 {q:,.1f}\n"
                  "기존 관찰 후보 사용 중지 · 반대 진입 신호 아님 · 자동주문 없음")
             try:
-                ack=bool(self.sender(msg))
+                ack=move.deliver(self.sender,msg)
                 LOG.info("TREND_WITHDRAWAL_DELIVERY episode=%s reason=%s acknowledged=%s",self.active_notice["episode"],reason,ack)
                 if ack:
                     self.active_notice=None
                     self.save_trend_state()
             except Exception as exc:
                 LOG.warning("TREND_WITHDRAWAL_DELIVERY_FAILED type=%s",type(exc).__name__)
+        moved=False
+        if self.motion_enabled and notify and not withdrawal_due:
+            try:
+                moved=move.dispatch(self,report,MIN_NET_RR,datetime.fromtimestamp(at,KST).strftime("%H:%M"))
+            except Exception as exc:
+                LOG.warning("MOVE_ERROR type=%s",type(exc).__name__)
         ev=self.trends.evaluate(report)
         if ev:
             LOG.info("TREND_MOMENTUM_EVENT minute=%s direction=%s delta=%s",minute,ev["direction"],ev["delta"])
-            if notify and not withdrawal_due and at-self.last_momentum_notice>=300:
+            if (notify and not moved and not withdrawal_due and
+                    (at-self.last_momentum_notice>=300 or
+                     (self.motion_enabled and ev["direction"]!=self.last_move.get("direction")))):
+
                 try:
-                    ack=bool(self.sender(format_trend_event(report,ev)))
+                    ack=move.deliver(self.sender,format_trend_event(report,ev))
                     LOG.info("TREND_MOMENTUM_DELIVERY minute=%s acknowledged=%s",minute,ack)
                     if ack:
+                        self.last_move["direction"]=ev["direction"]
                         self.last_momentum_notice=at
                         self.save_trend_state()
                 except Exception as exc:
@@ -1020,7 +1035,7 @@ class Observer:
                          f"확장 목표 {targets}\n"
                          f"중간 저항/지지 {barriers}\n"
                          "중간 장애물 돌파 조건부 · 가격 변동 시 재평가 · 정식 진입 미확정 · 자동주문 없음")
-                ack=bool(self.sender(message))
+                ack=move.deliver(self.sender,message)
                 LOG.info("MULTIHORIZON_SWING_DELIVERY minute=%s episode=%s acknowledged=%s",minute,pick["episode"],ack)
                 if ack:
                     self.trend_episode_sent=pick["episode"]

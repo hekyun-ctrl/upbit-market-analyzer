@@ -6,7 +6,8 @@ import math
 import statistics
 from lbank_trend_guard import guard_trend, macro_reference, apply_center_guard
 
-MIN_NET_RR = 1.8
+import os
+MIN_NET_RR = 1.5 if os.getenv("LBANK_OBSERVER_MIN_NET_RR")=="1.5" else 1.8
 
 
 def ema_series(values, n):
