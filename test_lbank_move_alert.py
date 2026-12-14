@@ -6,7 +6,7 @@ import lbank_move_alert as m
 class Alerts(unittest.TestCase):
     def setUp(self):
         self.r=dict(ready=True,at=12002,quote=1000,frames={k:dict(status="fresh",close=1000,
-          atr14=2,last_close_epoch=12000,volume_multiple=2) for k in ("1m","3m","5m","15m")},
+          atr14=2,last_close_epoch=12000,volume_multiple=1.5) for k in ("1m","3m","5m","15m")},
           trend=dict(preferred_direction=1,center_direction=1,frames={k:dict(score=3,ready=True)
           for k in ("1m","3m","5m","15m","1h")}),depth=dict(ask=1000),
           plans=[dict(direction=1,type="C",watch=999,triggered=True,status="candidate_observation",stop=995,target1=1012)])
@@ -45,3 +45,9 @@ class Alerts(unittest.TestCase):
         self.assertEqual(m.assess(self.r,1.5)[0]["kind"],"risk")
         self.r["frames"]["1m"]["volume_multiple"]=0.6
         self.assertIsNone(m.assess(self.r,1.5)[0])
+    def test_volume_only(self):
+        self.r["frames"]["1m"]["volume_multiple"]=2.5
+        self.r["plans"][0]["status"]="insufficient_room_or_risk"
+        ev,reason=m.assess(self.r,1.5)
+        self.assertEqual(reason,"volume_break")
+        self.assertIn("진입 조건 미확정",m.render(ev,1000,"test"))

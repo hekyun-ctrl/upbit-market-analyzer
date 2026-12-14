@@ -51,6 +51,10 @@ def assess(report, floor):
             return dict(kind="setup",d=d,level=level,entry=e,stop=stop,target=t,rr=gain/loss),"qualified"
     if (one.get("volume_multiple") or 0)>=1.25 and d*(one["close"]-level)>=.25*one["atr14"] and (vote("5m")<0 or vote("15m")<0 or tr.get("center_direction")==-d):
         return dict(kind="risk",d=d,level=level),"opposite_break"
+    if (vote("1m")>=3 and vote("3m")>=3 and vote("5m")>=2 and vote("15m")>=2
+            and (one.get("volume_multiple") or 0)>=2
+            and min(d*(q-level),d*(one["close"]-level))>=.5*one["atr14"]):
+        return dict(kind="impulse",d=d,level=level),"volume_break"
     return None,"no_confirmed_room"
 
 
@@ -58,6 +62,8 @@ def render(ev,quote,stamp):
     d=ev["d"]
     move="상향 돌파" if d==1 else "하향 이탈"
     head=f'BTCUSDT {stamp} KST · {ev["level"]:,.1f} {move} · 현재 {quote:,.1f}'
+    if ev["kind"]=="impulse":
+        return "[거래량 급증] "+head+"\n1·3·5·15분 방향 일치 · 진입 조건 미확정 · 추격 주의"
     if ev["kind"]=="risk":
         return ("[숏 위험]" if d==1 else "[롱 위험]")+" "+head+"\n거래량 동반 역방향 움직임 · 신규 진입 신호 아님"
     return (("[단기 롱 후보] " if d==1 else "[단기 숏 후보] ")+head+
@@ -105,7 +111,7 @@ def dispatch(observer,report,floor,stamp):
     key=ev["kind"]+str(side)
     if now-state.get(key,0)<900 and state.get("direction")==side:
         return False
-    if ev["kind"]=="risk" and state.get("direction")==side and now-observer.last_momentum_notice<300:
+    if ev["kind"]!="setup" and state.get("direction")==side and now-observer.last_momentum_notice<300:
         return False
     if now-state.get("attempt_"+key,0)<60:
         return False

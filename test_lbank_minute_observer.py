@@ -101,9 +101,15 @@ class CandidateEventGateTests(unittest.TestCase):
     def test_unified_net_rr_boundary(self):
         from lbank_trend_engine import MIN_NET_RR
         from lbank_minute_observer import SWING_MIN_NET_RR
-        self.assertEqual(MIN_NET_RR, 1.8)
-        self.assertEqual(SWING_MIN_NET_RR, 1.8)
-        for rr, allowed in ((1.79, False), (1.8, True), (1.81, True)):
+        import os
+        expected=1.5 if os.getenv("LBANK_OBSERVER_MIN_NET_RR")=="1.5" else 1.8
+        self.assertEqual(MIN_NET_RR, expected)
+        self.assertEqual(SWING_MIN_NET_RR, expected)
+        for threshold in (1.5,1.8):
+            for delta in (-0.01,0,0.01):
+                p=self.candidate(); p["net_rr"]=threshold+delta
+                self.assertEqual(bool(CandidateEventGate(threshold).evaluate(self.report(0,[p]))),delta>=0)
+        for rr, allowed in ((expected-.01, False), (expected, True), (expected+.01, True)):
             p=self.candidate(); p['net_rr']=rr
             self.assertEqual(bool(CandidateEventGate().evaluate(self.report(0,[p]))),allowed)
 
