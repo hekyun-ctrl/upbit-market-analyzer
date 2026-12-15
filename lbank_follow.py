@@ -5,7 +5,7 @@ import logging
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
-MIN_TARGET_DISTANCE = 250
+MIN_TARGET_DISTANCE = 200
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
