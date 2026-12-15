@@ -4,6 +4,7 @@ import logging
 import lbank_move_alert as move
 import lbank_fast_watch as fast
 import lbank_follow as follow
+import lbank_decision
 import lbank_history as history
 import math
 import os
@@ -99,6 +100,7 @@ def indicators(data):
         fib_from_low={str(f):lo+(hi-lo)*f for f in (.236,.382,.5,.618,.786)},
         ema_direction=(1 if es["9"]>es["21"] else -1 if es["9"]<es["21"] else 0)
             if es["9"] is not None and es["21"] is not None else None)
+    out.update(lbank_decision.extra(rows,rs["14"]))
     return out
 
 

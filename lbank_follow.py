@@ -1,7 +1,8 @@
 """BTC follow-up alerts. Persisted in Observer.last_move, no account access."""
 from datetime import datetime, timezone, timedelta
 from math import isfinite, floor, ceil
-import logging
+import logging, sys
+import lbank_decision as decision_v2
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -235,7 +236,7 @@ def continuous_setup(r):
 
 
 def update(o,r,bars=()):
-    review={"ctx":None,"decision":"no_setup","side":0}
+    review={"checks":{},"ctx":None,"decision":"no_setup","side":0}
     try:
         if getattr(o,"path",None) and bars:
             import lbank_case_review as cases
@@ -249,6 +250,10 @@ def update(o,r,bars=()):
         review["decision"]="error"
         raise
     finally:
+        try:
+            decision_v2.audit(r,review,sys.modules[__name__])
+        except Exception:
+            LOG.exception("BTC_DECISION_FAILED")
         if review["ctx"]:
             try:
                 ctx=review["ctx"]
@@ -307,12 +312,15 @@ def _evaluate(o,r,bars,review):
         if s:state[KEY]=s
     stage,msg=assess(r,s) if s else ("wait","no_setup")
     if stage!="pass":
+        review["checks"]["primary"]=msg
         try:
             turn,reason=early_turn(r)
             if turn and direction in (-1,1) and direction!=turn["d"]:
                 turn,reason=None,"opposite_event"
+            review["checks"]["early"]=reason
             if turn:
                 result,detail=assess(r,turn,early=True)
+                review["checks"]["early"]="pass" if result=="pass" else detail
                 LOG.info("BTC_EARLY_TURN side=%s stage=%s reason=%s",turn["d"],result,
                          "qualified" if result=="pass" else detail)
                 if result=="pass":
@@ -321,11 +329,22 @@ def _evaluate(o,r,bars,review):
                 LOG.info("BTC_EARLY_SKIP reason=%s",reason)
         except (ValueError,TypeError,KeyError,IndexError,ArithmeticError):
             LOG.exception("BTC_EARLY_INVALID")
-    if not s and direction is None:
+    if stage!="pass":
         candidate,detail=continuous_setup(r)
+        review["checks"]["continuous"]="pass" if candidate else detail
+        # Re-evaluate an obsolete target on fresh evidence only. Do not reset
+        # expired or stopped trades, override conflicts or reverse a signal.
+        if candidate and ((s and (s["d"]!=candidate["d"] or
+                            msg!=f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만" or
+                            s["d"]*(s["t1"]-r["quote"])>0 or
+                            s["d"]*(s["t1"]-one["close"])>0))
+                          or direction not in (None,candidate["d"])):
+            candidate,detail=None,"protected_existing"
+            review["checks"]["continuous"]=detail
         LOG.info("ENTRY_24H_CHECK minute=%s qualified=%s reason=%s",now//60,
                  bool(candidate),"pass" if candidate else detail)
         if candidate:
+            review["refresh"]=bool(s or direction is not None)
             s,stage,msg=candidate,"pass",detail
     if not s:return
     review.update(decision=stage,side=s["d"])
@@ -344,6 +363,9 @@ def _evaluate(o,r,bars,review):
         if review["ctx"]:
             try:
                 import lbank_case_review as cases
+                evidence=decision_v2.evidence(r)
+                body+="\n추세 점수 기준 "+({1:"상승",-1:"하락",0:"혼조"}[evidence["bias"]])
+                body+=" · 미확인 항목 "+str(len(evidence["missing"]))+"개(체결 CVD·청산 분포 포함)"
                 body+=cases.note(review["ctx"],s["d"])
                 body+=cases.indicators(r,s["d"])
                 body+=cases.similar(review["path"],review["ctx"],s["d"])
@@ -359,5 +381,3 @@ def _evaluate(o,r,bars,review):
             s.update(phase="pass",passed=now,ack=True)
             state[KEY]=s
     o.save_trend_state()
-
-
