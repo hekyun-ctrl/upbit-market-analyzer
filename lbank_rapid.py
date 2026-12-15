@@ -99,6 +99,7 @@ class Rapid:
     def __init__(self, send):
         self.send=send
         self.detector=Detector()
+        self.boundary=None
         self.seen=time.monotonic()
         self.down=False
         self.log_at=0
@@ -115,6 +116,19 @@ class Rapid:
         if self.seen >= self.log_at:
             LOG.info("RAPID_ALIVE updated=%s lag=%.2f queued=%s",t,now-t,self.out.qsize())
             self.log_at=self.seen+60
+        try:
+            import lbank_case_review
+            if self.boundary is None:
+                from lbank_boundary import Boundary
+                self.boundary=Boundary()
+            early=self.boundary.tick(t,c,lbank_case_review.boundary)
+            if early:
+                if msg:
+                    msg+="\n"+early
+                else:
+                    self.out.put_nowait((self.seen,early))
+        except Exception as exc:
+            LOG.error("EARLY_FAILED type=%s",type(exc).__name__)
         if msg:
             LOG.info("RAPID_EVENT updated=%s price=%s level=%s direction=%s",t,c,self.detector.level,self.detector.direction)
             self.out.put_nowait((self.seen,msg))
