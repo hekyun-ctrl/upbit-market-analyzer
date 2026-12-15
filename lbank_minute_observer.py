@@ -654,7 +654,11 @@ def candle_health(path, healthy, now, sender):
         if event:
             key, stopped, stamp = event
             label = "스윙 감시 중단 · 연속 완료봉 부족" if stopped else "스윙 봉 감시 복구 · 연속 완료봉 확보"
-            if sender("[ZB BTCUSDT] " + label + " | " + datetime.fromtimestamp(stamp,KST).strftime("%H:%M KST")):
+            from lbank_telegram_transport import ENTRY_ONLY
+            if ENTRY_ONLY:
+                db.execute("DELETE FROM notices WHERE id=?", (key,))
+                LOG.info("SWING_CANDLE_NOTICE down=%s suppressed=true", stopped)
+            elif sender("[ZB BTCUSDT] " + label + " | " + datetime.fromtimestamp(stamp,KST).strftime("%H:%M KST")):
                 db.execute("DELETE FROM notices WHERE id=?", (key,))
                 LOG.info("SWING_CANDLE_NOTICE down=%s acknowledged=true",stopped)
 
