@@ -5,6 +5,8 @@ import logging
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
+MIN_TARGET_DISTANCE = 250
+LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
 LOG.info("BTC_EARLY_TURN_ENABLED closed_break=True min_volume=1.25 first_barrier=True")
@@ -124,7 +126,7 @@ def assess(r,s,*,early=False):
     if now-s["at"]>=900:return "end","15분 관찰 만료"
     if not valid(one.get("atr14")) or not valid(q) or one.get("status")!="fresh" or not 0<=now-one["last_close_epoch"]<35:return "wait","최신 시세 확인 중"
     if d*(q-stop)<=0 or d*(one["close"]-stop)<=0:return "end","무효화 가격 이탈"
-    if d*(t-q)<300:return "end","1차 목표까지 300달러 미만"
+    if d*(t-q)<MIN_TARGET_DISTANCE:return "end",f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"
     for zone in (r.get("history") or {}).get("resistance" if d==1 else "support",[]):
         barrier=zone[0 if d==1 else 1]
         if zone[3]=="contested" and 0<d*(barrier-q)<d*(t-q):return "end","목표 앞 주요 매물대 확인"
@@ -143,7 +145,7 @@ def assess(r,s,*,early=False):
     e=edge(r,d)
     if not e:return "wait","호가 확인 중"
     worst=(ceil((e+d*min(10,one["atr14"]*.15))*10) if d>0 else floor((e+d*min(10,one["atr14"]*.15))*10))/10
-    if d*(t-worst)<300:return "wait","호가 반영 후 300달러 미달"
+    if d*(t-worst)<MIN_TARGET_DISTANCE:return "wait",f"호가 반영 후 {MIN_TARGET_DISTANCE}달러 미달"
     risk=d*(worst-stop)
     if not 0<risk<=worst*.006 or d*(q-stop)<one["atr14"]*.75:return "wait","손절폭 부적합"
     loss=risk+.0006*(worst+stop)+.0002*stop+.0001*worst

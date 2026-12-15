@@ -27,7 +27,7 @@ class FollowTest(unittest.TestCase):
     def test_no_chase(self):
         self.r["ready"]=False
         f.update(self.o,self.r)
-        self.r["quote"]=47100
+        self.r["quote"]=47150
         self.tick();self.tick()
         self.o.sender.assert_not_called()
         self.assertNotIn(f.KEY,self.o.last_move)
@@ -35,7 +35,7 @@ class FollowTest(unittest.TestCase):
         s=f.start(self.r,1)
         s["stop"]=46800
         self.assertIn("손익비",f.assess(self.r,s)[1])
-        s.update(stop=46900,t1=47305)
+        s.update(stop=46900,t1=47255)
         self.assertEqual(f.assess(self.r,s)[0],"wait")
     def test_no_repeat(self):
         self.r["ready"]=False
@@ -116,3 +116,14 @@ class FollowTest(unittest.TestCase):
         self.r['trend']['frames']['3m']['score']=-1
         f.update(self.o,self.r)
         self.o.sender.assert_not_called()
+
+    def test_target_after_execution_buffer(self):
+        for d in (1,-1):
+            self.setUp()
+            self.r['trend']['center_direction']=d
+            for v in self.r['trend']['frames'].values(): v['score']=3*d
+            self.frames['1m'].update(vwap20=47000-5*d,atr14=30)
+            s=f.start(self.r,d)
+            for distance,stage in [(249.9,'end'),(250,'wait'),(254.5,'wait'),(254.6,'pass'),(270,'pass')]:
+                s['t1']=round(47000+d*distance,1)
+                self.assertEqual(f.assess(self.r,s)[0],stage,(d,distance))

@@ -6,7 +6,7 @@ import lbank_fast_watch as f
 class Early(unittest.TestCase):
     def setUp(self):
         self.one=dict(status='fresh',last_close_epoch=1800000000,close=47000,atr14=70,ema={21:46980},vwap20=46970,rsi={7:56},macd={'hist':2})
-        self.big=dict(status='fresh',last_close_epoch=1800000000,swing_high=47300,swing_low=46500)
+        self.big=dict(status='fresh',last_close_epoch=1800000000,swing_high=47250,swing_low=46500)
         self.r=dict(at=1800000005,quote=47000,frames={'1m':self.one,'15m':self.big})
         self.prev=(1799999940,46900)
     def test_distance(self):

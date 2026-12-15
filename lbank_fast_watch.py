@@ -33,7 +33,7 @@ def detect(report, previous):
         if d*(previous[1]-level)>=0 or min(d*(c-level),d*(q-level))<=0:return
         if d*(c-previous[1])<max(atr, .0012*c) or d*hist<=0 or d*(rsi-50)<5:return
         target=g["swing_high" if d==1 else "swing_low"]
-        if not math.isfinite(target) or target<=0 or d*(target-q)<300:return
+        if not math.isfinite(target) or target<=0 or d*(target-q)<follow.MIN_TARGET_DISTANCE:return
         return d,level,target
     except (KeyError,TypeError,ValueError,AttributeError,IndexError):
         return
