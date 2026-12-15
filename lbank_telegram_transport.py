@@ -16,6 +16,31 @@ import urllib.request
 LOG = logging.getLogger("lbank_telegram_transport")
 
 
+ENTRY_ONLY = False
+
+
+def enable_entry_only():
+    global ENTRY_ONLY
+    ENTRY_ONLY = True
+    LOG.info("TELEGRAM_POLICY entry_only=true rapid=false health=false results=false")
+
+
+def eligible_entry(message):
+    if not isinstance(message, str):
+        return False
+    lines = message.splitlines()
+    if len(lines) < 3:
+        return False
+    header = lines[0]
+    if header.startswith("[LBank BTCUSDT | "):
+        return (lines[1].startswith("✅ 조건부 진입 검토 가능") and
+                all(key in message for key in ("진입가:", "손절가:", "목표가1:")))
+    return (any(header.startswith(f"[BTC {side} | {status}]")
+                for side in ("롱", "숏")
+                for status in ("진입 조건 충족", "단기 전환 조건 충족 · 상위 추세 역방향"))
+            and all(key in message for key in ("진입가 검토 ", "손절가·무효 ", "목표가 1차 ")))
+
+
 def classify_telegram_status(code):
     return {
         400: "bad_request_or_invalid_chat",
@@ -77,6 +102,10 @@ class TelegramTransport:
         return None
 
     def send(self, message, buttons=None):
+        if ENTRY_ONLY and not eligible_entry(message):
+            self.last_class = "suppressed_by_policy"
+            LOG.info("TELEGRAM_FILTER non_entry=true sent=false")
+            return False
         if not self.chat_id:
             self.last_class = "missing_chat_id"
             self.failures += 1
