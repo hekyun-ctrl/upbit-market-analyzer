@@ -5,6 +5,15 @@ import logging
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
+RR_FLOOR = 1.5
+RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
+LOG.info("BTC_RR_POLICY floor=%s reference=%s target=first", RR_FLOOR, RR_REFERENCE)
+
+def rr_band(rr):
+    if not isfinite(rr) or rr < RR_FLOOR:
+        return "below"
+    return "flex" if rr < RR_REFERENCE else "standard"
+
 KST=timezone(timedelta(hours=9))
 
 def label(d):
@@ -74,11 +83,15 @@ def assess(r,s):
     if not 0<risk<=worst*.006 or d*(q-stop)<one["atr14"]*.75:return "wait","손절폭 부적합"
     loss=risk+.0006*(worst+stop)+.0002*stop+.0001*worst
     gain=d*(t-worst)-.0006*(worst+t)-.0002*t-.0001*worst
-    if gain<1.5*loss:return "wait","예상 순손익비 1.5 미달"
+    rr=gain/loss
+    band=rr_band(rr)
+    LOG.info("BTC_FIRST_RR direction=%d net=%.5f band=%s",d,rr,band)
+    if band=="below":return "wait",f"예상 순손익비 {RR_FLOOR} 미달"
+    note=f" · {RR_REFERENCE} 미만" if band=="flex" else ""
     lo,hi=sorted([round(q,1),worst])
     second=f'{s["t2"]:,.1f}' if s["t2"] else "미확인"
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}\n"
-                   f"남은 폭 {d*(t-worst):,.1f}달러 · 예상 순손익비 {gain/loss:.2f}배\n범위 밖 추격 금지 · 자동주문 없음")
+                   f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
 def hint(r,d):
     s=start(r,d)

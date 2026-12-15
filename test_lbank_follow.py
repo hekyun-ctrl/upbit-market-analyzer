@@ -89,3 +89,30 @@ class FollowTest(unittest.TestCase):
         self.r["signal_conflict"]=True
         f.update(self.o,self.r)
         self.o.sender.assert_not_called()
+
+    def test_reference_not_required(self):
+        for rr, expected in [(1.49999,'below'), (1.5,'flex'), (1.79999,'flex'),
+                             (1.8,'standard'), (float('nan'),'below')]:
+            self.assertEqual(f.rr_band(rr),expected)
+
+    def test_flex_delivery_both_sides(self):
+        for d in (1,-1):
+            self.setUp()
+            self.o.last_move['direction']=d
+            self.r['trend']['center_direction']=d
+            for v in self.r['trend']['frames'].values():v['score']=3*d
+            self.frames['1m']['vwap20']=47000-60*d
+            f.update(self.o,self.r)
+            self.o.sender.assert_called_once()
+            self.assertIn('1.8 미만',self.o.sender.call_args.args[0])
+            self.tick()
+            self.o.sender.assert_called_once()
+
+    def test_flex_never_uses_second_target_or_bypasses_trend(self):
+        self.frames['1m']['vwap20']=46940
+        s=f.start(self.r,1)
+        s.update(t1=47320,t2=49000)
+        self.assertIn('손익비',f.assess(self.r,s)[1])
+        self.r['trend']['frames']['3m']['score']=-1
+        f.update(self.o,self.r)
+        self.o.sender.assert_not_called()
