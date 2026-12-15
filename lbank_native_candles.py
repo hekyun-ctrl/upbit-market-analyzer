@@ -213,7 +213,7 @@ class NativeCandleStore:
                 self.db.execute("INSERT OR IGNORE INTO native_arrivals VALUES(?,?,?,?)",
                                 (300,bucket,int(wall_received),"lbank_native_1m_derived_5m"))
         LOG.info("NATIVE_MINUTE_GAP_REPAIRED start=%d source=%s derived_5m=%s",
-                 start, "backup" if archived else "dual_final_reply", finished is not None)
+                 start, "shadow" if archived and getattr(self,"shadow",False) else "backup" if archived else "dual_final_reply", finished is not None)
         return [finished] if finished is not None else []
 
     def reference_minute(self, reference, wall_received):

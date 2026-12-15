@@ -5,6 +5,7 @@ import time
 
 import aiohttp
 
+from lbank_native_candles import NativeCandleStore
 from lbank_zb.candle_evidence import closed_reply, FIELDS, REFERENCE_URL, WS_URL
 
 LOG = logging.getLogger("lbank_restart")
@@ -50,6 +51,7 @@ async def restore(store):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
         offset = 0
         gaps = []
+        checked = None
         while True:
             try:
                 gaps = missing(store, time.time())
@@ -75,6 +77,29 @@ async def restore(store):
                     remaining = missing(store,time.time())
                     LOG.info("BACKUP_SYNC gaps=%d returned=%d remaining=%d newest_gap=%s",
                              len(gaps),len(pairs),len(remaining),remaining[0] if remaining else None)
+                # Exercise the actual replay path on an isolated database, even
+                # when a fast deployment finished between minute boundaries.
+                bucket = int(time.time()-8)//300*300-300
+                if checked != bucket:
+                    starts = list(range(bucket,bucket+300,60))
+                    async with session.get(URL, params=[("s",str(s)) for s in starts],
+                                           allow_redirects=False) as resp:
+                        resp.raise_for_status()
+                        sample = await resp.json()
+                    shadow = NativeCandleStore(":memory:", reconcile_closes=True)
+                    shadow.shadow = True
+                    try:
+                        for pair in sample:
+                            ref = validate(pair,starts)
+                            if ref:
+                                shadow.recover_reference_minute(ref,time.time(),archived=True)
+                        row = shadow.db.execute("SELECT * FROM native_bars WHERE period=300").fetchone()
+                        live = store.db.execute("SELECT * FROM native_bars WHERE period=300 AND start=? AND quality='stream_closed'",(bucket,)).fetchone()
+                        match = bool(row and live and all(row[k]==live[k] for k in FIELDS))
+                        LOG.info("BACKUP_SELFTEST bucket=%d samples=%d rebuilt=%s match_live=%s",bucket,len(sample),bool(row),match)
+                        checked = bucket
+                    finally:
+                        shadow.db.close()
             except Exception as exc:
                 LOG.warning("BACKUP_RETRY reason=%s", type(exc).__name__)
             await asyncio.sleep(15 if offset and offset < len(gaps or []) else 45)
