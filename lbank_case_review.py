@@ -68,6 +68,7 @@ def context(rows, report):
         any(len(r)!=6 or not all(map(math.isfinite,r)) or r[3]<=0 or
             not r[3]<=min(r[1],r[4])<=max(r[1],r[4])<=r[2] for r in data)):
         return None
+    publish(data,report,t)
     tags,levels=shape(data[-45:])
     last=data[-1]
     q=report["quote"]
@@ -214,3 +215,31 @@ def indicators(r,d):
     if r.get("funding_forecast") is not None:
         lines.append(f"예상 펀딩률 {float(r['funding_forecast'])*100:.4f}%")
     return "\n"+"\n".join(lines)
+
+
+# One atomic snapshot shared by the minute observer and the native stream.
+boundary = None
+
+
+def publish(data,report,t):
+    global boundary
+    f=report["frames"]
+    if f["1m"].get("status")!="fresh":
+        return
+    hi=max(r[2] for r in data[-5:])
+    lo=min(r[3] for r in data[-5:])
+    levels=set()
+    for k in ("5m","15m","1h"):
+        frame=f.get(k,{})
+        if frame.get("status")=="fresh":
+            for key in ("swing_low","swing_high"):
+                p=frame.get(key)
+                if p and math.isfinite(p):
+                    levels.add(p)
+    for i in range(2,len(data)-2):
+        for j,d in ((2,1),(3,-1)):
+            p=data[i][j]
+            if all(d*(p-data[x][j])>0 for x in (i-2,i-1,i+1,i+2)):
+                levels.add(p)
+    buffer=max(5,min(25,(f["1m"].get("atr14") or 50)*.12))
+    boundary=(int(t),lo,hi,buffer,tuple(sorted(levels)),data[-1][4])
