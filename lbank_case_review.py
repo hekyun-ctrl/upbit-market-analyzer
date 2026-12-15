@@ -63,12 +63,15 @@ def shape(rows):
 def context(rows, report):
     data = [tuple(map(float,r[:6])) for r in rows[-90:]]
     t=report["frames"]["1m"]["last_close_epoch"]
-    if (len(data)<35 or data[-1][0]+60!=t or
+    if (len(data)<5 or data[-1][0]+60!=t or
         any(b[0]-a[0]!=60 for a,b in zip(data,data[1:])) or
         any(len(r)!=6 or not all(map(math.isfinite,r)) or r[3]<=0 or
             not r[3]<=min(r[1],r[4])<=max(r[1],r[4])<=r[2] for r in data)):
         return None
     publish(data,report,t)
+    if len(data)<35:
+        LOG.info("CASE_WARMUP available=%d required=35 early_ready=true",len(data))
+        return None
     tags,levels=shape(data[-45:])
     last=data[-1]
     q=report["quote"]
