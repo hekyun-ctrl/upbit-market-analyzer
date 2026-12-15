@@ -1998,6 +1998,8 @@ def run():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
+    from lbank_telegram_transport import enable_entry_only
+    enable_entry_only()
     from lbank_market_read import start_market_reader
     start_market_reader()
     try:
