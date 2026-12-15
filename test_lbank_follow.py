@@ -14,7 +14,7 @@ class FollowTest(unittest.TestCase):
         f.update(self.o,self.r)
     def test_long_once(self):
         f.update(self.o,self.r)
-        self.assertFalse(self.o.sender.called)
+        self.o.sender.assert_called_once()
         self.tick();self.tick();self.tick()
         self.o.sender.assert_called_once()
         msg=self.o.sender.call_args.args[0]
@@ -25,11 +25,12 @@ class FollowTest(unittest.TestCase):
         for a in self.r["trend"]["frames"].values():a["score"]=-3
         self.assertEqual(f.assess(self.r,f.start(self.r,-1))[0],"pass")
     def test_no_chase(self):
+        self.r["ready"]=False
         f.update(self.o,self.r)
         self.r["quote"]=47100
         self.tick();self.tick()
-        self.o.sender.assert_called_once()
-        self.assertIn("300달러 미만",self.o.sender.call_args.args[0])
+        self.o.sender.assert_not_called()
+        self.assertNotIn(f.KEY,self.o.last_move)
     def test_cost_and_range(self):
         s=f.start(self.r,1)
         s["stop"]=46800
@@ -49,3 +50,42 @@ class FollowTest(unittest.TestCase):
         self.r["quote"]=46880
         self.tick()
         self.assertIn("무효",self.o.sender.call_args.args[0])
+
+    def test_unannounced_stop(self):
+        self.r["ready"]=False
+        f.update(self.o,self.r)
+        self.r["quote"]=46880
+        self.tick()
+        self.o.sender.assert_not_called()
+
+    def test_silent_timeout(self):
+        self.r["ready"]=False
+        f.update(self.o,self.r)
+        for _ in range(16):self.tick()
+        self.o.sender.assert_not_called()
+
+    def test_failed_send_has_no_followup(self):
+        self.o.sender.return_value=False
+        f.update(self.o,self.r)
+        self.r["quote"]=47400
+        self.tick()
+        self.o.sender.assert_called_once()
+
+    def test_target_once(self):
+        f.update(self.o,self.r)
+        self.r["quote"]=47400
+        self.tick();self.tick()
+        self.assertEqual(self.o.sender.call_count,2)
+        self.assertIn("1차 목표",self.o.sender.call_args.args[0])
+
+    def test_reversal(self):
+        f.update(self.o,self.r)
+        self.r["trend"].update(center_direction=-1,timing_direction=-1)
+        self.tick();self.tick()
+        self.assertEqual(self.o.sender.call_count,2)
+        self.assertIn("추세 반전",self.o.sender.call_args.args[0])
+
+    def test_conflict(self):
+        self.r["signal_conflict"]=True
+        f.update(self.o,self.r)
+        self.o.sender.assert_not_called()

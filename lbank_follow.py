@@ -88,35 +88,62 @@ def hint(r,d):
     if state=="pass":return "대기 · 다음 1분봉 지속 여부 확인"
     return "대기 · "+msg
 
-def update(o,r):
-    state=o.last_move; now=r["at"]; s=state.get(KEY)
+def update(o,r,bars=()):
+    state=o.last_move
+    now=r["at"]
+    one=r["frames"]["1m"]
     direction=state.get("direction") if o.last_momentum_notice==now else None
-    if s and now-s["at"]>1200:
-        state.pop(KEY,None);s=None;o.save_trend_state()
-    if s and now>s["at"] and s.get("phase")=="pass" and now-s["passed"]>=60:
-        state.pop(KEY,None);o.save_trend_state();s=None
-    if s and now>s["at"]:
-        d=s["d"];stage,msg=assess(r,s)
-        if direction==-d:stage,msg="end","반대 방향 급변"
-        if s["phase"]=="pass":
-            if stage=="pass":return
-            stage,msg="end","조건 해제 · 미체결 진입 무효"
-        LOG.info("FOLLOW300 state=%s direction=%s age=%s",stage,d,now-s["at"])
-        if stage=="wait":return
-        if stage=="pass":
-            s.update(phase="pass",passed=now)
-        else:state.pop(KEY,None)
+    conflict=r.get("signal_conflict",False)
+    s=state.get(KEY)
+    if s and s.get("phase")=="pass" and s.get("ack"):
+        # Only report levels seen after notification. Never infer an account fill.
+        d=s["d"]
+        stamp=datetime.fromtimestamp(s["passed"],KST).strftime("%H:%M:%S")
+        values=[r["quote"]]
+        for row in bars:
+            if s.get("checked",s["passed"])<=row[0]<one["last_close_epoch"]:
+                values.extend(row[2:4])
+        hit=lambda x:any(d*(v-x)>=0 for v in values)
+        stop=any(d*(v-s["stop"])<=0 for v in values)
+        target=hit(s["t1"]) and not s.get("first")
+        second=s.get("t2") and hit(s["t2"])
+        trend=r.get("trend") or {}
+        reverse=trend.get("center_direction")==-d and trend.get("timing_direction")==-d
+        if stop and (target or second):msg="목표·손절 모두 관측 · 순서 미확인"
+        elif stop:msg=f'손절 기준 도달 · 신호 무효 {s["stop"]:,.1f}'
+        elif second:msg=f'2차 목표 도달 {s["t2"]:,.1f}'
+        elif target:msg=f'1차 목표 도달 {s["t1"]:,.1f}'
+        elif reverse:msg="중심·단기 추세 반전"
+        else:return
+        ack=o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
+        LOG.info("FOLLOW300_RESULT signal=%s ack=%s",stamp,bool(ack))
+        if ack:
+            if target and s.get("t2") and not (second or stop or reverse):
+                s.update(first=True,checked=now)
+            else:state.pop(KEY,None)
+            o.save_trend_state()
+        return
+    if s and (s.get("phase")!="wait" or now-s["at"]>=900 or direction==-s["d"]):
+        state.pop(KEY,None)
         o.save_trend_state()
-        title="진입 조건 충족" if stage=="pass" else "신규 진입 무효"
-        if stage in ("end","pass"):
-            stamp=datetime.fromtimestamp(now,KST).strftime("%H:%M:%S")
-            ack=o.sender(f"[BTC {label(d)} | {title}] {stamp} KST\n{msg}")
-            LOG.info("FOLLOW300_DELIVERY state=%s telegram=%s",stage,bool(ack))
-            if not ack and stage=="pass":
-                state.pop(KEY,None);o.save_trend_state()
-        if direction!=-d:return
-    if direction in (1,-1) and KEY not in state:
+        s=None
+    if conflict:return
+    if not s:
+        if direction not in (-1,1) or state.get("follow_sent_minute")==now//60:return
         s=start(r,direction)
-        if s and assess(r,s)[0]!="end":
-            state[KEY]=s;o.save_trend_state()
-            LOG.info("FOLLOW300 armed direction=%s",direction)
+        if not s:return
+        state[KEY]=s
+    stage,msg=assess(r,s)
+    LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
+    if stage=="end":state.pop(KEY,None)
+    elif stage=="pass":
+        stamp=datetime.fromtimestamp(now,KST).strftime("%H:%M:%S")
+        state.pop(KEY,None)
+        o.save_trend_state()
+        ack=o.sender(f"[BTC {label(s['d'])} | 진입 조건 충족] {stamp} KST\n{msg}\n마감봉 추세·거래량·VWAP 확인")
+        LOG.info("FOLLOW300_DELIVERY state=pass telegram=%s",bool(ack))
+        if ack:
+            state["follow_sent_minute"]=now//60
+            s.update(phase="pass",passed=now,ack=True)
+            state[KEY]=s
+    o.save_trend_state()

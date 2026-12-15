@@ -798,7 +798,7 @@ def recovery_watch(report, rows, path, sender):
                         notice = (f"[LBank BTCUSDT | 지지 회복 롱 후보] {datetime.fromtimestamp(minute,KST):%m-%d %H:%M KST}\n"
                                   f"관찰 {low:,.0f}~{high:,.0f} · 매도호가 {entry:,.1f} · 손절관찰 {stop:,.1f}\n"
                                   f"목표 47,700 / 47,880 / 48,060 · 균등분할 순손익비 {rr:.2f} · 자동주문 없음")
-                        reason = "acknowledged" if sender(notice) else "delivery_failed"
+                        reason = "internal_only" if sender is None else ("acknowledged" if sender(notice) else "delivery_failed")
                         if reason=="delivery_failed":
                             state="armed"
         db.execute("INSERT OR REPLACE INTO recovery_watch VALUES('btc',?,?,?,?,?)",
@@ -943,64 +943,27 @@ class Observer:
                 LOG.info("BTC_HISTORY_ANALYSIS %s",json.dumps(report["history"],allow_nan=False,separators=(",",":")))
             except Exception:
                 LOG.exception("BTC_HISTORY_ANALYSIS_ERROR")
-        reason=candidate_withdrawal(report,self.active_notice)
-        withdrawal_due=bool(reason and notify)
-        if withdrawal_due and at>=self.withdraw_retry_after:
-            self.withdraw_retry_after=at+60
-            labels={"trend_data_unavailable":"추세 자료 부족",
-                    "candidate_stop_breached":"후보 손절 관찰선 이탈",
-                    "trend_direction_changed":"기존 방향 또는 후보 변경",
-                    "sealed_minute_structure_breach":"완료 1분봉 구조 이탈",
-                    "quote_structure_breach":"현재가 구조 이탈",
-                    "opposing_closed_frames":"반대 시간봉 근거",
-                    "countertrend_not_confirmed":"상위 추세와 불일치",
-                    "center_countertrend":"중심 추세와 반대 방향",
-                    "center_unconfirmed":"중심 추세 미확정",
-                    "nearest_barrier_rr_insufficient":"첫 장애물 손익비 미달"}
-            side="롱" if self.active_notice["direction"]==1 else "숏"
-            msg=(f"[LBank BTCUSDT | 기존 {side} 후보 철회] {datetime.fromtimestamp(at,KST):%m-%d %H:%M:%S} KST\n"
-                 f"{labels.get(reason,reason)} · 현재가 {q:,.1f}\n"
-                 "기존 관찰 후보 사용 중지 · 반대 진입 신호 아님 · 자동주문 없음")
-            try:
-                ack=move.deliver(self.sender,msg)
-                LOG.info("TREND_WITHDRAWAL_DELIVERY episode=%s reason=%s acknowledged=%s",self.active_notice["episode"],reason,ack)
-                if ack:
-                    self.active_notice=None
-                    self.save_trend_state()
-            except Exception as exc:
-                LOG.warning("TREND_WITHDRAWAL_DELIVERY_FAILED type=%s",type(exc).__name__)
-        moved=False
-        if self.motion_enabled and notify and not withdrawal_due:
-            try:
-                moved=move.dispatch(self,report,MIN_NET_RR,datetime.fromtimestamp(at,KST).strftime("%H:%M"))
-            except Exception as exc:
-                LOG.warning("MOVE_ERROR type=%s",type(exc).__name__)
-        if notify and self.motion_enabled and not moved and not withdrawal_due and not report.get("swing_plan"):
-            try:
-                moved=fast.watch(self,report,snap["intervals"]["1m"]["bars"])
-            except Exception as exc:
-                LOG.warning("EARLY300_ERROR type=%s",type(exc).__name__)
         ev=self.trends.evaluate(report)
-        if ev:
-            LOG.info("TREND_MOMENTUM_EVENT minute=%s direction=%s delta=%s",minute,ev["direction"],ev["delta"])
-            if (notify and not moved and not withdrawal_due and
-                    (at-self.last_momentum_notice>=300 or
-                     (self.motion_enabled and ev["direction"]!=self.last_move.get("direction")))):
-
-                try:
-                    ack=move.deliver(self.sender,format_trend_event(report,ev))
-                    LOG.info("TREND_MOMENTUM_DELIVERY minute=%s acknowledged=%s",minute,ack)
-                    if ack:
-                        self.last_move["direction"]=ev["direction"]
-                        self.last_momentum_notice=at
-                        self.save_trend_state()
-                except Exception as exc:
-                    LOG.warning("TREND_MOMENTUM_DELIVERY_FAILED type=%s",type(exc).__name__)
         if notify and self.motion_enabled:
+            bars=one["bars"]
             try:
-                follow.update(self,report)
-            except Exception as exc:
-                LOG.warning("FOLLOW300_ERROR type=%s",type(exc).__name__)
+                event,why=move.assess(report,MIN_NET_RR)
+                early=fast.detect(report,(bars[-2][0]+60,bars[-2][4])) if len(bars)>1 else None
+                pick=report.get("swing_plan")
+                sides={x for x in (event and event["d"],early and early[0],
+                                  ev and ev["direction"],pick and pick["direction"]) if x in (-1,1)}
+                LOG.info("BTC_INTERNAL_ONLY minute=%s reason=%s sides=%s",minute,why,sorted(sides))
+                if len(sides)==1:
+                    self.last_move["direction"]=sides.pop()
+                    self.last_momentum_notice=at
+                report["signal_conflict"]=len(sides)>1
+            except Exception:
+                LOG.exception("BTC_INTERNAL_EVAL_ERROR")
+                report["signal_conflict"]=True
+            try:
+                follow.update(self,report,bars)
+            except Exception:
+                LOG.exception("FOLLOW300_ERROR")
         try:
             self.pullback_study.evaluate(report,snap)
         except (KeyError, ValueError, TypeError, IndexError, ArithmeticError):
@@ -1010,7 +973,7 @@ class Observer:
         rows = snap["intervals"]["1m"]["bars"]
         if notify:
             try:
-                recovery_watch(report, rows, self.path+".recovery.sqlite3", self.sender)
+                recovery_watch(report, rows, self.path+".recovery.sqlite3", None)
             except (sqlite3.Error, ValueError, OSError) as exc:
                 LOG.warning("BTC_RECOVERY_WATCH_ERROR type=%s", type(exc).__name__)
         try:
@@ -1039,44 +1002,10 @@ class Observer:
                  minute,trend.get("phase"),trend.get("preferred_direction"),trend.get("macro_direction"),
                  trend.get("invalidation"),bool(pick),trend.get("center_direction"),
                  trend.get("timing_direction"),trend.get("center_phase"))
-        if pick and notify and not withdrawal_due and pick["episode"] is not None and pick["episode"]!=self.trend_episode_sent and at>=self.trend_retry_after:
-            self.trend_retry_after=at+300
-            try:
-                side="롱" if pick["direction"]==1 else "숏"
-                targets=" / ".join(f'{t["price"]:,.1f} (순R {t["net_rr"]:.2f})' for t in pick["targets"])
-                barriers=", ".join(f'{v:,.1f}' for v in pick["intermediate_barriers"]) or "별도 확인"
-                macro="상위 시간봉 충분" if pick["macro_ready"] else "1·4시간봉 일부 미확보"
-                phase="추세 전환 형성" if trend["phase"]=="reversal_forming" else "추세 지속"
-                message=(f"[LBank BTCUSDT | 조건부 추세 스윙 후보] {datetime.fromtimestamp(at,KST):%m-%d %H:%M KST}\n"
-                         f"{phase} · {side} · {macro}\n"
-                         f"첫 장애물까지 순R {pick['nearest_net_rr']:.2f} · 확장 목표는 조건부\n"
-                         f"호가 {pick['entry']:,.1f} · 구조 손절 후보 {pick['stop']:,.1f}\n"
-                         f"추세 무효화 {pick['trend_invalidation']:,.1f}\n"
-                         f"확장 목표 {targets}\n"
-                         f"중간 저항/지지 {barriers}\n"
-                         "중간 장애물 돌파 조건부 · 가격 변동 시 재평가 · 정식 진입 미확정 · 자동주문 없음")
-                ack=move.deliver(self.sender,message+history.context(report.get("history")))
-                LOG.info("MULTIHORIZON_SWING_DELIVERY minute=%s episode=%s acknowledged=%s",minute,pick["episode"],ack)
-                if ack:
-                    self.trend_episode_sent=pick["episode"]
-                    self.active_notice={k:pick[k] for k in ("episode","direction","stop")}
-                    self.save_trend_state()
-            except Exception as exc:
-                LOG.warning("MULTIHORIZON_SWING_DELIVERY_FAILED type=%s",type(exc).__name__)
         return True
 
     def run(self):
-        LOG.info("MINUTE_OBSERVER_STARTED policy=%s formal_entry=false orders=false",POLICY)
-        marker=self.path+".swing_alert_v1_ack"
-        if os.getenv("LBANK_MINUTE_OBSERVER_NOTIFY","true").lower()=="true" and not os.path.exists(marker):
-            try:
-                ack=self.sender("[ZB | 스윙 알림 연결 점검] 1~2시간 후보의 자동 감시를 시작했습니다. 이 메시지는 매매 신호가 아닙니다.")
-                LOG.info("SWING_PICK_TRANSPORT_CHECK acknowledged=%s",bool(ack))
-                if ack:
-                    with open(marker,"a",encoding="utf-8"):
-                        pass
-            except Exception as exc:
-                LOG.warning("SWING_PICK_TRANSPORT_CHECK failed type=%s",type(exc).__name__)
+        LOG.info("MINUTE_OBSERVER_STARTED policy=%s notifications=qualified_only orders=false",POLICY)
         while True:
             try:
                 self.poll(time.time())
