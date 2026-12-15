@@ -150,7 +150,7 @@ class NativeCandleStore:
         self.current, self.last_seen = None, None
         self.pending_close, self.close_reference = None, None
 
-    def recover_reference_minute(self, reference, wall_received):
+    def recover_reference_minute(self, reference, wall_received, *, archived=False):
         """Seal only a missing minute backed by two identical boundary replies.
 
         This is exchange trade-chart evidence, not mark/index history or a
@@ -198,7 +198,7 @@ class NativeCandleStore:
             self.db.execute("INSERT OR REPLACE INTO native_bars VALUES(?,?,?,?,?,?,?,?,?,?)",
                             (60,start,o,h,l,c,v,t,updated,"stream_closed"))
             self.db.execute("INSERT OR REPLACE INTO native_arrivals VALUES(?,?,?,?)",
-                            (60,start,int(wall_received),"lbank_native_dual_final_reply_recovery"))
+                            (60,start,int(wall_received),"lbank_backup_dual_final_reply" if archived else "lbank_native_dual_final_reply_recovery"))
             if self.current == start:
                 self.current, self.last_seen = None, None
             if self.pending_close == start:
@@ -212,8 +212,8 @@ class NativeCandleStore:
             if finished is not None:
                 self.db.execute("INSERT OR IGNORE INTO native_arrivals VALUES(?,?,?,?)",
                                 (300,bucket,int(wall_received),"lbank_native_1m_derived_5m"))
-        LOG.info("NATIVE_MINUTE_GAP_REPAIRED start=%d source=dual_final_reply derived_5m=%s",
-                 start, finished is not None)
+        LOG.info("NATIVE_MINUTE_GAP_REPAIRED start=%d source=%s derived_5m=%s",
+                 start, "backup" if archived else "dual_final_reply", finished is not None)
         return [finished] if finished is not None else []
 
     def reference_minute(self, reference, wall_received):
@@ -479,6 +479,8 @@ class NativeCandleThread(threading.Thread):
                     trust_env=True, headers={"Origin": "https://www.lbank.com"}) as reference_session:
                 finalizer = asyncio.create_task(self._final_minutes(reference_session, store))
                 LOG.info("NATIVE_INDEPENDENT_MINUTE_RECOVERY_STARTED source=dual_final_reply capture_grace_s=%d return_grace_s=%d connect_lead_s=%d", MINUTE_REFERENCE_CAPTURE_GRACE, MINUTE_REFERENCE_RETURN_GRACE, MINUTE_REFERENCE_CONNECT_LEAD)
+                from lbank_restart import restore
+                backup = asyncio.create_task(restore(store))
                 stream = asyncio.create_task(self._stream(store))
                 try:
                     done, _ = await asyncio.wait((stream, finalizer),
@@ -487,9 +489,10 @@ class NativeCandleThread(threading.Thread):
                         task.result()
                     raise RuntimeError("native collector task exited")
                 finally:
+                    backup.cancel()
                     finalizer.cancel()
                     stream.cancel()
-                    await asyncio.gather(finalizer, stream, return_exceptions=True)
+                    await asyncio.gather(backup, finalizer, stream, return_exceptions=True)
         finally:
             store.db.close()
 
