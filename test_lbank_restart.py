@@ -32,3 +32,22 @@ class Replay(unittest.TestCase):
         pair[0]['received_ms']+=4000
         self.assertIsNone(validate(pair,[3000]))
         self.assertIsNone(validate(pair[:1],[3000]))
+
+    def test_independent(self):
+        from lbank_restart import rebuild
+        store=NativeCandleStore(':memory:',reconcile_closes=True)
+        self.addCleanup(store.db.close)
+        pairs=[evidence(s) for s in range(3000,3300,60)]
+        five=evidence(3000)
+        for x in five:
+            x['raw'].update(b='5m',h='10',i='1000',k=3300)
+            x.update(server_ms=3301000,received_ms=3302000)
+        pairs.append(five)
+        for x in pairs[0]:
+            x['raw']['h']='2.001'
+            x['raw']['i']='200.1'
+        self.assertEqual(rebuild(store,3000,pairs,3400),'volume_mismatch')
+        self.assertEqual(store.db.execute('select count(*) from native_bars').fetchone()[0],0)
+        pairs[0]=evidence(3000)
+        self.assertEqual(rebuild(store,3000,pairs,3400),'verified_replay')
+        self.assertEqual(rebuild(store,3000,pairs,3400,True),'live_matched')
