@@ -56,6 +56,32 @@ def start(r,d):
     stop=round(ref-d*atr,1)
     return dict(d=d,at=r["at"],stop=stop,t1=targets[0],t2=next((t for t in targets[1:] if d*(t-targets[0])>=atr),None),phase="wait")
 
+LOG.info("IMPULSE_POLICY enabled=true closed_1_3_5=true conditional_only=true")
+
+
+def impulse_evidence(r, d, level):
+    """Neutral 15m only. A strong closed break may lead the slow histogram."""
+    f = r["frames"]
+    tf = r["trend"]["frames"]
+    one = f["1m"]
+    if not valid(level) or not valid(one.get("atr14")) or not valid(r.get("quote")):
+        return False
+    if tf["15m"].get("score") != 0:
+        return False
+    for k,minimum in (("1m",2.5),("3m",1.5),("5m",1.5)):
+        score=tf[k].get("score")
+        hist=(f[k].get("macd") or {}).get("hist")
+        vol=f[k].get("volume_multiple")
+        if not (valid(vol) and vol>=minimum and valid(d*score if isinstance(score,(int,float)) else None)
+                and d*score>=4 and isinstance(hist,(int,float)) and valid(d*hist)):
+            return False
+    if not valid(one.get("close")) or min(d*(v-level) for v in (one["close"],r["quote"])) < .15*one["atr14"]:
+        return False
+    book=r.get("depth") or {}
+    bid,ask=book.get("bid"),book.get("ask")
+    return valid(bid) and valid(ask) and 0<ask-bid<=bid*.0005
+
+
 def early_turn(r):
     """Evaluate a closed three-bar break independently of slow direction notices."""
     plans=[p for p in r.get("plans",()) if p.get("triggered") and p.get("type") in ("B","C")]
@@ -74,9 +100,11 @@ def early_turn(r):
     allowed=(None,"countertrend_not_confirmed","center_countertrend")
     if any(tr.get(k) not in allowed for k in ("guard_reason","center_guard_reason")):
         return None,"guard"
-    if tr.get("center_direction") not in (-1,1) or tr.get("timing_direction")==-d:
+    impulse=impulse_evidence(r,d,p.get("watch"))
+    if tr.get("timing_direction")==-d or (tr.get("center_direction") not in (-1,1) and
+            not (impulse and tr.get("center_direction")==0)):
         return None,"conflict"
-    if not (tr.get("center_direction")==-d or d*(tf["1h"].get("score") or 0)<0):
+    if not (impulse or tr.get("center_direction")==-d or d*(tf["1h"].get("score") or 0)<0):
         return None,"normal_route"
     for k in ("1m","3m","5m","15m","1h"):
         score=tf[k].get("score")
@@ -95,11 +123,18 @@ def early_turn(r):
         return None,"close_vwap"
     if one["volume_multiple"]<1.25:
         return None,"volume"
+    leading=False
     for k in ("5m","15m"):
         hist=(f[k].get("macd") or {}).get("hist")
         vwap=f[k].get("vwap20")
-        if not isinstance(hist,(int,float)) or not isfinite(hist) or d*hist<=0 or not valid(vwap) or d*(q-vwap)<=0:
+        if not isinstance(hist,(int,float)) or not isfinite(hist) or not valid(vwap) or d*(q-vwap)<=0:
             return None,"confirmation"
+        if d*hist<=0:
+            if k!="15m" or not impulse:
+                return None,"confirmation"
+            leading=True
+    if leading:
+        LOG.info("IMPULSE_CHECK side=%s quote=%s level=%s hist15=%s",d,q,level,hist)
     if not isinstance(r.get("history"),dict) or not all(k in r["history"] for k in ("support","resistance")) or not valid(p.get("stop")) or d*(q-p["stop"])<=0:
         return None,"risk_data"
     s=start(r,d)
@@ -117,6 +152,9 @@ def early_turn(r):
             s["t1"]=min((s["t1"],round(v-d*q*.00015,1)),key=lambda x:d*x)
     if not valid(s["stop"]) or not valid(s["t1"]):
         return None,"invalid_geometry"
+    if leading or (impulse and not (tr.get("center_direction")==-d or d*tf["1h"]["score"]<0)):
+        s["impulse"]=True
+        LOG.info("IMPULSE_RISK side=%s room=%.1f stop_pct=%.3f",d,d*(s["t1"]-q),100*d*(q-s["stop"])/q)
     s.update(t2=None,early=True)
     return s,"detected"
 
@@ -298,6 +336,8 @@ def _evaluate(o,r,bars,review):
         state.pop(KEY,None)
         o.save_trend_state()
         title="단기 전환 조건 충족 · 상위 추세 역방향" if s.get("early") else "진입 조건 충족"
+        if s.get("impulse"):
+            title="조건부 진입 · 단기 돌파 · 15분 중립"
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
         review.update(stop=s["stop"],target=s["t1"])
