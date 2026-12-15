@@ -168,6 +168,34 @@ def hint(r,d):
     if state=="pass":return "대기 · 다음 1분봉 지속 여부 확인"
     return "대기 · "+msg
 
+def continuous_setup(r):
+    """No momentum event required. Use only current aligned closed-bar evidence."""
+    tr = r.get("trend") or {}
+    d = tr.get("center_direction")
+    if (not r.get("ready") or r.get("signal_conflict") or not tr.get("ready")
+            or d not in (-1, 1) or tr.get("timing_direction") != d
+            or tr.get("preferred_direction") == -d or tr.get("guard_reason")
+            or tr.get("center_guard_reason")):
+        return None, "trend"
+    book = r.get("depth") or {}
+    bid, ask = book.get("bid"), book.get("ask")
+    if not (valid(bid) and valid(ask) and bid < ask and ask-bid <= bid*.0005):
+        return None, "book"
+    h = r.get("history") or {}
+    if "support" not in h or "resistance" not in h:
+        return None, "history"
+    if any(p.get("triggered") and p.get("direction") == -d for p in r.get("plans",())):
+        return None, "opposite_setup"
+    candidate = start(r, d)
+    if not candidate:
+        return None, "no_target"
+    stage, detail = assess(r, candidate)
+    if stage != "pass":
+        return None, detail
+    candidate["continuous"] = True
+    return candidate, detail
+
+
 def update(o,r,bars=()):
     state=o.last_move
     now=r["at"]
@@ -228,6 +256,12 @@ def update(o,r,bars=()):
                 LOG.info("BTC_EARLY_SKIP reason=%s",reason)
         except (ValueError,TypeError,KeyError,IndexError,ArithmeticError):
             LOG.exception("BTC_EARLY_INVALID")
+    if not s and direction is None:
+        candidate,detail=continuous_setup(r)
+        LOG.info("ENTRY_24H_CHECK minute=%s qualified=%s reason=%s",now//60,
+                 bool(candidate),"pass" if candidate else detail)
+        if candidate:
+            s,stage,msg=candidate,"pass",detail
     if not s:return
     LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
     if stage=="end":state.pop(KEY,None)
@@ -236,10 +270,15 @@ def update(o,r,bars=()):
         state.pop(KEY,None)
         o.save_trend_state()
         title="단기 전환 조건 충족 · 상위 추세 역방향" if s.get("early") else "진입 조건 충족"
-        ack=o.sender(f"[BTC {label(s['d'])} | {title}] {stamp} KST\n{msg}\n마감봉 추세·거래량·VWAP 확인")
+        expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
+        body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
+        ack=o.sender(f"[BTC {label(s['d'])} | {title}] {stamp} KST\n"
+                     f"우주심님 · LBank BTCUSDT · {expires}까지 유효\n{body}\n"
+                     "마감봉 추세·거래량·VWAP 확인 · 체결 전 시세 확인")
         LOG.info("FOLLOW300_DELIVERY state=pass telegram=%s",bool(ack))
         if ack:
             state["follow_sent_minute"]=now//60
             s.update(phase="pass",passed=now,ack=True)
             state[KEY]=s
     o.save_trend_state()
+
