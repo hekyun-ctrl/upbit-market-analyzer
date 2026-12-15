@@ -7,6 +7,7 @@ LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
 RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
+LOG.info("BTC_EARLY_TURN_ENABLED closed_break=True min_volume=1.25 first_barrier=True")
 LOG.info("BTC_RR_POLICY floor=%s reference=%s target=first", RR_FLOOR, RR_REFERENCE)
 
 def rr_band(rr):
@@ -53,7 +54,71 @@ def start(r,d):
     stop=round(ref-d*atr,1)
     return dict(d=d,at=r["at"],stop=stop,t1=targets[0],t2=next((t for t in targets[1:] if d*(t-targets[0])>=atr),None),phase="wait")
 
-def assess(r,s):
+def early_turn(r):
+    """Evaluate a closed three-bar break independently of slow direction notices."""
+    plans=[p for p in r.get("plans",()) if p.get("triggered") and p.get("type") in ("B","C")]
+    if len(plans)!=1 or not r.get("ready") or r.get("signal_conflict"):
+        return None,"no_unique_break"
+    p=plans[0]
+    d=p["direction"]
+    if d != (1 if p["type"]=="C" else -1):
+        return None,"direction"
+    f=r["frames"]
+    tr=r.get("trend") or {}
+    tf=tr.get("frames",{})
+    if any(not tf.get(k,{}).get("ready") or f.get(k,{}).get("status")!="fresh"
+           for k in ("1m","3m","5m","15m","1h")):
+        return None,"history"
+    allowed=(None,"countertrend_not_confirmed","center_countertrend")
+    if any(tr.get(k) not in allowed for k in ("guard_reason","center_guard_reason")):
+        return None,"guard"
+    if tr.get("center_direction") not in (-1,1) or tr.get("timing_direction")==-d:
+        return None,"conflict"
+    if not (tr.get("center_direction")==-d or d*(tf["1h"].get("score") or 0)<0):
+        return None,"normal_route"
+    for k in ("1m","3m","5m","15m","1h"):
+        score=tf[k].get("score")
+        if not isinstance(score,(int,float)) or not isfinite(score):
+            return None,"missing_score"
+    if min(d*tf[k]["score"] for k in ("1m","3m","5m"))<3 or d*tf["15m"]["score"] < -1:
+        return None,"momentum"
+    one=f["1m"]
+    q=r["quote"]
+    level=p.get("watch")
+    if not all(valid(v) for v in (level,q,one.get("close"),one.get("atr14"),one.get("volume_multiple"))):
+        return None,"invalid"
+    if min(d*(v-level) for v in (one["close"],q))<=0 or abs(q-one["close"])>one["atr14"]:
+        return None,"lost_break"
+    if not valid(one.get("vwap20")) or d*(one["close"]-one["vwap20"])<=0:
+        return None,"close_vwap"
+    if one["volume_multiple"]<1.25:
+        return None,"volume"
+    for k in ("5m","15m"):
+        hist=(f[k].get("macd") or {}).get("hist")
+        vwap=f[k].get("vwap20")
+        if not isinstance(hist,(int,float)) or not isfinite(hist) or d*hist<=0 or not valid(vwap) or d*(q-vwap)<=0:
+            return None,"confirmation"
+    if not isinstance(r.get("history"),dict) or not all(k in r["history"] for k in ("support","resistance")) or not valid(p.get("stop")) or d*(q-p["stop"])<=0:
+        return None,"risk_data"
+    s=start(r,d)
+    if not s:
+        return None,"no_target"
+    # Keep the wider structural stop and cap the target at the first obstacle.
+    s["stop"]=min((s["stop"],p["stop"]),key=lambda v:d*v)
+    levels=[p.get("nearest_barrier"),f["5m"].get("swing_high" if d==1 else "swing_low")]
+    for zone in r["history"].get("resistance" if d==1 else "support",[]):
+        if zone[0]<=q<=zone[1]:
+            return None,"inside_zone"
+        levels.append(zone[0 if d==1 else 1])
+    for v in levels:
+        if valid(v) and d*(v-q)>0:
+            s["t1"]=min((s["t1"],round(v-d*q*.00015,1)),key=lambda x:d*x)
+    if not valid(s["stop"]) or not valid(s["t1"]):
+        return None,"invalid_geometry"
+    s.update(t2=None,early=True)
+    return s,"detected"
+
+def assess(r,s,*,early=False):
     d=s["d"];q=r["quote"];now=r["at"];f=r["frames"]
     stop=s["stop"];t=s["t1"];one=f["1m"]
     if now-s["at"]>=900:return "end","15분 관찰 만료"
@@ -71,9 +136,9 @@ def assess(r,s):
         return d*(frame.get("score") or 0) if frame.get("ready") else 0
     if tr.get("center_direction")==-d and vote("15m")<=-3:return "end","15분·중심 추세 반대"
     if min(vote("1m"),vote("3m"))<1:return "wait","1·3분 방향 미일치"
-    if vote("5m")<2 or vote("15m")<1:return "wait","5·15분 추세 확인 중"
+    if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
-    if tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0:return "wait","상위 추세 확인 중"
+    if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
     if (one.get("volume_multiple") or 0)<1 or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
     e=edge(r,d)
     if not e:return "wait","호가 확인 중"
@@ -141,19 +206,35 @@ def update(o,r,bars=()):
         o.save_trend_state()
         s=None
     if conflict:return
-    if not s:
-        if direction not in (-1,1) or state.get("follow_sent_minute")==now//60:return
+    if state.get("follow_sent_minute")==now//60:return
+    if not s and direction in (-1,1):
         s=start(r,direction)
-        if not s:return
-        state[KEY]=s
-    stage,msg=assess(r,s)
+        if s:state[KEY]=s
+    stage,msg=assess(r,s) if s else ("wait","no_setup")
+    if stage!="pass":
+        try:
+            turn,reason=early_turn(r)
+            if turn and direction in (-1,1) and direction!=turn["d"]:
+                turn,reason=None,"opposite_event"
+            if turn:
+                result,detail=assess(r,turn,early=True)
+                LOG.info("BTC_EARLY_TURN side=%s stage=%s reason=%s",turn["d"],result,
+                         "qualified" if result=="pass" else detail)
+                if result=="pass":
+                    s,stage,msg=turn,result,detail
+            elif reason!="no_unique_break":
+                LOG.info("BTC_EARLY_SKIP reason=%s",reason)
+        except (ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+            LOG.exception("BTC_EARLY_INVALID")
+    if not s:return
     LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
     if stage=="end":state.pop(KEY,None)
     elif stage=="pass":
         stamp=datetime.fromtimestamp(now,KST).strftime("%H:%M:%S")
         state.pop(KEY,None)
         o.save_trend_state()
-        ack=o.sender(f"[BTC {label(s['d'])} | 진입 조건 충족] {stamp} KST\n{msg}\n마감봉 추세·거래량·VWAP 확인")
+        title="단기 전환 조건 충족 · 상위 추세 역방향" if s.get("early") else "진입 조건 충족"
+        ack=o.sender(f"[BTC {label(s['d'])} | {title}] {stamp} KST\n{msg}\n마감봉 추세·거래량·VWAP 확인")
         LOG.info("FOLLOW300_DELIVERY state=pass telegram=%s",bool(ack))
         if ack:
             state["follow_sent_minute"]=now//60
