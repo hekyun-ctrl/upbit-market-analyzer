@@ -247,9 +247,10 @@ def _evaluate(o,r,bars,review):
         elif target:msg=f'1차 목표 도달 {s["t1"]:,.1f}'
         elif reverse:msg="중심·단기 추세 반전"
         else:return
-        ack=o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
+        from lbank_telegram_transport import ENTRY_ONLY
+        ack=False if ENTRY_ONLY else o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
         LOG.info("FOLLOW300_RESULT signal=%s ack=%s",stamp,bool(ack))
-        if ack:
+        if ENTRY_ONLY or ack:
             if target and s.get("t2") and not (second or stop or reverse):
                 s.update(first=True,checked=now)
             else:state.pop(KEY,None)
