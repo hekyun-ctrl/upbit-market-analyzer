@@ -239,6 +239,8 @@ class OrderBookShadowThread:
             time.sleep(max(1.0, self.interval - duration))
 
     def start(self):
+        from lbank_archive import run
+        threading.Thread(target=run,args=(self.directory,),daemon=True,name="depth-archive").start()
         thread = threading.Thread(target=self._loop, daemon=True,
                                   name="lbank-perpetual-orderbook-shadow")
         thread.start()
