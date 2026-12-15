@@ -197,6 +197,29 @@ def continuous_setup(r):
 
 
 def update(o,r,bars=()):
+    review={"ctx":None,"decision":"no_setup","side":0}
+    try:
+        if getattr(o,"path",None) and bars:
+            import lbank_case_review as cases
+            review["path"]=str(o.path)+".cases.sqlite3"
+            review["ctx"]=cases.context(bars,r)
+    except Exception:
+        LOG.exception("CASE_CONTEXT_FAILED")
+    try:
+        return _evaluate(o,r,bars,review)
+    except Exception:
+        review["decision"]="error"
+        raise
+    finally:
+        if review["ctx"]:
+            try:
+                ctx=review["ctx"]
+                cases.record(review["path"],ctx,review["decision"],review["side"] or ctx["side"],review.get("stop"),review.get("target"))
+            except Exception:
+                LOG.exception("CASE_RECORD_FAILED")
+
+
+def _evaluate(o,r,bars,review):
     state=o.last_move
     now=r["at"]
     one=r["frames"]["1m"]
@@ -204,6 +227,7 @@ def update(o,r,bars=()):
     conflict=r.get("signal_conflict",False)
     s=state.get(KEY)
     if s and s.get("phase")=="pass" and s.get("ack"):
+        review.update(decision="tracking",side=s["d"])
         # Only report levels seen after notification. Never infer an account fill.
         d=s["d"]
         stamp=datetime.fromtimestamp(s["passed"],KST).strftime("%H:%M:%S")
@@ -235,7 +259,9 @@ def update(o,r,bars=()):
         state.pop(KEY,None)
         o.save_trend_state()
         s=None
-    if conflict:return
+    if conflict:
+        review["decision"]="conflict"
+        return
     if state.get("follow_sent_minute")==now//60:return
     if not s and direction in (-1,1):
         s=start(r,direction)
@@ -263,6 +289,7 @@ def update(o,r,bars=()):
         if candidate:
             s,stage,msg=candidate,"pass",detail
     if not s:return
+    review.update(decision=stage,side=s["d"])
     LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
     if stage=="end":state.pop(KEY,None)
     elif stage=="pass":
@@ -272,13 +299,24 @@ def update(o,r,bars=()):
         title="단기 전환 조건 충족 · 상위 추세 역방향" if s.get("early") else "진입 조건 충족"
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
+        review.update(stop=s["stop"],target=s["t1"])
+        if review["ctx"]:
+            try:
+                import lbank_case_review as cases
+                body+=cases.note(review["ctx"],s["d"])
+                body+=cases.indicators(r,s["d"])
+                body+=cases.similar(review["path"],review["ctx"],s["d"])
+            except Exception:
+                LOG.exception("CASE_NOTE_FAILED")
         ack=o.sender(f"[BTC {label(s['d'])} | {title}] {stamp} KST\n"
                      f"우주심님 · LBank BTCUSDT · {expires}까지 유효\n{body}\n"
                      "마감봉 추세·거래량·VWAP 확인 · 체결 전 시세 확인")
+        review["decision"]="sent" if ack else "delivery_failed"
         LOG.info("FOLLOW300_DELIVERY state=pass telegram=%s",bool(ack))
         if ack:
             state["follow_sent_minute"]=now//60
             s.update(phase="pass",passed=now,ack=True)
             state[KEY]=s
     o.save_trend_state()
+
 
