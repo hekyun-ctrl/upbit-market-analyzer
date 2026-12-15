@@ -414,6 +414,12 @@ class NativeCandleThread(threading.Thread):
         self.path = path or os.getenv("LBANK_NATIVE_CANDLE_DB", "/data/lbank_native_candles.sqlite3")
 
     def run(self):
+        self.rapid = None
+        try:
+            from lbank_rapid import start
+            self.rapid = start()
+        except Exception as exc:
+            LOG.error("RAPID_START_FAILED type=%s", type(exc).__name__)
         while True:
             try:
                 asyncio.run(self._run())
@@ -515,9 +521,21 @@ class NativeCandleThread(threading.Thread):
                         async for msg in ws:
                             if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                                 frame = decode_frame(msg.data)
-                                for bar in store.ingest(frame, time.monotonic()):
+                                closed = store.ingest(frame, time.monotonic())
+                                for bar in closed:
                                     LOG.info("NATIVE_CANDLE_CLOSED %s", json.dumps(bar))
                                 if frame.get("x") == 2 and frame.get("z") in (3, 4):
+                                    if getattr(self, "rapid", None) is not None:
+                                        try:
+                                            now = time.time()
+                                            rows = frame.get("d", [])
+                                            for row in ([rows] if isinstance(rows, dict) else rows):
+                                                if (row.get("b") == "1m" and
+                                                        int(row["c"]) == store.current and
+                                                        int(row["k"]) < store.current + 60):
+                                                    self.rapid.tick(parse_bar(row), now)
+                                        except Exception as exc:
+                                            LOG.error("RAPID_TICK_FAILED type=%s", type(exc).__name__)
                                     delay = 2
                                     if time.monotonic() >= next_log:
                                         LOG.info("NATIVE_CANDLES_STATUS %s", json.dumps(store.status()))
@@ -544,3 +562,4 @@ class NativeCandleThread(threading.Thread):
                 store.disconnected()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 60)
+
