@@ -41,6 +41,29 @@ def eligible_entry(message):
             and all(key in message for key in ("진입가 검토 ", "손절가·무효 ", "목표가 1차 ")))
 
 
+def brief_entry(message):
+    """Render the validated BTC follow alert only. Preserve prices and expiry."""
+    if not isinstance(message,str) or not message.startswith("[BTC "):
+        return message
+    lines=message.splitlines()
+    if len(lines)<4 or not eligible_entry(message):
+        return message
+    header=lines[0].partition("]")[0][1:]
+    expiry=lines[1].split(" · ")[-1]
+    entry=lines[2].partition(" · ")[0]
+    stop,sep,targets=lines[3].partition(" · 목표가 1차 ")
+    if not (expiry.endswith("까지 유효") and entry.startswith("진입가 검토 ")
+            and stop.startswith("손절가·무효 ") and sep):
+        return message
+    first,_,second=targets.partition(" / 2차 ")
+    target="🎯 1차 "+first
+    if second and second!="미확인":
+        target+=" · 2차 "+second
+    return "\n".join([header+" · "+expiry.split("까지")[0]+" KST까지",
+        entry.replace("진입가 검토 ","진입가 "),stop.replace("손절가·무효 ","🛑 손절가 "),
+        target,"범위 밖 추격 금지 · 자동주문 없음"])
+
+
 def classify_telegram_status(code):
     return {
         400: "bad_request_or_invalid_chat",
@@ -112,7 +135,7 @@ class TelegramTransport:
             LOG.error("TELEGRAM_TRANSPORT_FAILURE method=sendMessage class=%s",
                       self.last_class)
             return False
-        args = {"chat_id": self.chat_id, "text": message}
+        args = {"chat_id": self.chat_id, "text": brief_entry(message)}
         if buttons is not None:
             args["reply_markup"] = {"inline_keyboard": buttons}
         return self._post("sendMessage", args) is not None
