@@ -64,6 +64,8 @@ def audit(r,review,follow):
     info.update(t=one.get("last_close_epoch"),price=r["quote"],state=review["decision"],
                 refresh=review.get("refresh",False),side=review["side"],checks=review.get("checks",{}),patterns=ctx["tags"] if ctx else None,
                 stop=review.get("stop"),target=review.get("target"),paper=0)
+    if review.get("pressure"):
+        info.update(pressure=review["pressure"],pressure_entry=review.get("pressure_entry",False))
     if d and r.get("ready") and not r.get("signal_conflict"):
         s=follow.start(r,d)
         if s:
@@ -127,6 +129,9 @@ def save(path,info,bars):
                       "live":(live,v["stop"],v["target"]),
                       "paper":(v["paper"],v.get("paper_stop"),v.get("paper_target")),
                       "bias":(v["bias"],None,None)}
+                if v.get("pressure"):
+                    arms["pressure_"+v["pressure"]["phase"]]=(-1,None,None)
+                    if v.get("pressure_entry"):arms["prior_local"]=(0,None,None)
                 result={k:outcome(rows,at,n,*params) for k,params in arms.items()}
                 db.execute("INSERT INTO outcomes_v2 VALUES(?,?,?)",(at,n,json.dumps(result)))
                 LOG.info("BTC_PAIRED_V2 t=%d n=%d state=%s overlapping=true per_btc=true %s",at,n,v["state"],result)

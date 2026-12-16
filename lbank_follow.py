@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 from math import isfinite, floor, ceil
 import logging, sys
 import lbank_decision as decision_v2
+import lbank_pressure as pressure
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -346,6 +347,22 @@ def _evaluate(o,r,bars,review):
         if candidate:
             review["refresh"]=bool(s or direction is not None)
             s,stage,msg=candidate,"pass",detail
+    if review["ctx"]:
+        try:
+            p=pressure.detect(review["ctx"]["rows"],one)
+            review["checks"]["pressure"]="absent"
+            if p:
+                review["pressure"]=p
+                blocked=(stage=="pass" or direction==1 or
+                         (s and (s["d"]!=-1 or stage=="end")) or
+                         now-state.get("pressure_sent",-1000)<600)
+                candidate,detail=(None,"existing_or_cooldown") if blocked else pressure.qualify(r,p,sys.modules[__name__])
+                review["checks"]["pressure"]="pass" if candidate else detail
+                if candidate:
+                    s,stage,msg=candidate,"pass",detail
+        except Exception:
+            review["checks"]["pressure"]="invalid"
+            LOG.exception("BTC_PRESSURE_ERROR")
     if not s:return
     review.update(decision=stage,side=s["d"])
     LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
@@ -357,8 +374,15 @@ def _evaluate(o,r,bars,review):
         title="단기 전환 조건 충족 · 상위 추세 역방향" if s.get("early") else "진입 조건 충족"
         if s.get("impulse"):
             title="조건부 진입 · 단기 돌파 · 15분 중립"
+        if s.get("pressure"):
+            title="조건부 진입 · 지지 압축" if s["pressure"]["phase"]=="compression" else "조건부 진입 · 지지 이탈 초기"
+            review["pressure_entry"]=True
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
+        if s.get("pressure"):
+            setup=s["pressure"]
+            body+=f"\n지지 {setup['level']:,.1f} · 재접근 포함 {setup['visits']}회 · 변동폭 {setup['width_ratio']:.0%}로 축소"
+            body+="\n고점 하락·반등 약화 · 범위 밖 진입 금지"
         review.update(stop=s["stop"],target=s["t1"])
         if review["ctx"]:
             try:
@@ -377,6 +401,7 @@ def _evaluate(o,r,bars,review):
         review["decision"]="sent" if ack else "delivery_failed"
         LOG.info("FOLLOW300_DELIVERY state=pass telegram=%s",bool(ack))
         if ack:
+            if s.get("pressure"):state["pressure_sent"]=now
             state["follow_sent_minute"]=now//60
             s.update(phase="pass",passed=now,ack=True)
             state[KEY]=s
