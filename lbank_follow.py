@@ -43,7 +43,13 @@ def bound_targets(r,s):
     # BTC USDT distances. Stay inside both the ATR budget and absolute cap.
     first=min(500.,max(300.,7*atr))
     second=min(750.,max(450.,10*atr))
+    third=min(1000.,max(600.,13*atr))
     levels={s["t1"]}
+    if valid(s.get("t3")):levels.add(s["t3"])
+    pivots=(r.get("history") or {}).get("pivots") or {}
+    for v in pivots.get("above" if d==1 else "below",[]):
+        if valid(v) and d*(v-q)>0:
+            levels.add(round(v-d*q*.00015,1))
     if valid(s.get("t2")):levels.add(s["t2"])
     k="swing_high" if d==1 else "swing_low"
     for tf in ("5m","15m"):
@@ -59,8 +65,10 @@ def bound_targets(r,s):
     limit=q+d*first
     cap=(floor(round(limit*10,8)) if d==1 else ceil(round(limit*10,8)))/10
     s["t1"]=min((ordered[0],cap),key=lambda x:d*x)
-    s["t2"]=None if s.get("early") or s.get("pressure") else next(
+    s["t2"]=next(
         (v for v in ordered if d*(v-s["t1"])>=atr and d*(v-q)<=second),None)
+    s["t3"]=next((v for v in ordered if d*(v-s["t2"])>=atr and
+                  d*(v-q)<=third),None) if s["t2"] is not None else None
     if s["t1"]==cap:
         LOG.info("BTC_TARGET_CAP side=%s quote=%s atr=%s first=%s second=%s",d,q,atr,cap,s["t2"])
 
@@ -194,7 +202,7 @@ def early_turn(r):
     if leading or (impulse and not (tr.get("center_direction")==-d or d*tf["1h"]["score"]<0)):
         s["impulse"]=True
         LOG.info("IMPULSE_RISK side=%s room=%.1f stop_pct=%.3f",d,d*(s["t1"]-q),100*d*(q-s["stop"])/q)
-    s.update(t2=None,early=True)
+    s.update(t2=None,t3=None,early=True)
     return s,"detected"
 
 def assess(r,s,*,early=False):
@@ -235,7 +243,8 @@ def assess(r,s,*,early=False):
     note=f" · {RR_REFERENCE} 미만" if band=="flex" else ""
     lo,hi=sorted([round(q,1),worst])
     second=f'{s["t2"]:,.1f}' if s["t2"] else "미확인"
-    return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}\n"
+    third=f' / 3차 {s["t3"]:,.1f}' if s.get("t3") else ""
+    return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
 def hint(r,d):
@@ -320,11 +329,13 @@ def _evaluate(o,r,bars,review):
         hit=lambda x:any(d*(v-x)>=0 for v in values)
         stop=any(d*(v-s["stop"])<=0 for v in values)
         target=hit(s["t1"]) and not s.get("first")
-        second=s.get("t2") and hit(s["t2"])
+        second=s.get("t2") and not s.get("second") and hit(s["t2"])
+        third=s.get("t3") and hit(s["t3"])
         trend=r.get("trend") or {}
         reverse=trend.get("center_direction")==-d and trend.get("timing_direction")==-d
-        if stop and (target or second):msg="목표·손절 모두 관측 · 순서 미확인"
+        if stop and (target or second or third):msg="목표·손절 모두 관측 · 순서 미확인"
         elif stop:msg=f'손절 기준 도달 · 신호 무효 {s["stop"]:,.1f}'
+        elif third:msg=f'3차 목표 도달 {s["t3"]:,.1f}'
         elif second:msg=f'2차 목표 도달 {s["t2"]:,.1f}'
         elif target:msg=f'1차 목표 도달 {s["t1"]:,.1f}'
         elif reverse:msg="중심·단기 추세 반전"
@@ -333,7 +344,9 @@ def _evaluate(o,r,bars,review):
         ack=False if ENTRY_ONLY else o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
         LOG.info("FOLLOW300_RESULT signal=%s ack=%s",stamp,bool(ack))
         if ENTRY_ONLY or ack:
-            if target and s.get("t2") and not (second or stop or reverse):
+            if second and s.get("t3") and not (third or stop or reverse):
+                s.update(first=True,second=True,checked=now)
+            elif target and s.get("t2") and not (second or third or stop or reverse):
                 s.update(first=True,checked=now)
             else:state.pop(KEY,None)
             o.save_trend_state()

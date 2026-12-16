@@ -56,9 +56,12 @@ def brief_entry(message):
             and stop.startswith("손절가·무효 ") and sep):
         return message
     first,_,second=targets.partition(" / 2차 ")
+    second,_,third=second.partition(" / 3차 ")
     target="🎯 1차 "+first
     if second and second!="미확인":
         target+=" · 2차 "+second
+        if third and third!="미확인":
+            target+=" · 3차 "+third
     return "\n".join([header+" · "+expiry.split("까지")[0]+" KST까지",
         entry.replace("진입가 검토 ","진입가 "),stop.replace("손절가·무효 ","🛑 손절가 "),
         target,"범위 밖 추격 금지 · 자동주문 없음"])
