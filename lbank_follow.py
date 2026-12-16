@@ -34,6 +34,37 @@ def edge(r,d):
     if valid(e) and valid(q) and abs(e-q)<=q*.0005:
         return max(e,q) if d==1 else min(e,q)
 
+def bound_targets(r,s):
+    """Tighten only. Recheck pending plans as volatility and barriers move."""
+    q=r["quote"]
+    d=s["d"]
+    atr=r["frames"]["1m"].get("atr14")
+    if not valid(atr) or not valid(q):return
+    # BTC USDT distances. Stay inside both the ATR budget and absolute cap.
+    first=min(500.,max(300.,7*atr))
+    second=min(750.,max(450.,10*atr))
+    levels={s["t1"]}
+    if valid(s.get("t2")):levels.add(s["t2"])
+    k="swing_high" if d==1 else "swing_low"
+    for tf in ("5m","15m"):
+        frame=r["frames"].get(tf) or {}
+        v=frame.get(k)
+        if frame.get("status")=="fresh" and valid(v) and d*(v-q)>0:
+            levels.add(round(v-d*q*.00015,1))
+    for zone in (r.get("history") or {}).get("resistance" if d==1 else "support",[]):
+        v=zone[0 if d==1 else 1]
+        if valid(v) and d*(v-q)>0:
+            levels.add(round(v-d*q*.00015,1))
+    ordered=sorted(levels,key=lambda x:d*x)
+    limit=q+d*first
+    cap=(floor(round(limit*10,8)) if d==1 else ceil(round(limit*10,8)))/10
+    s["t1"]=min((ordered[0],cap),key=lambda x:d*x)
+    s["t2"]=None if s.get("early") or s.get("pressure") else next(
+        (v for v in ordered if d*(v-s["t1"])>=atr and d*(v-q)<=second),None)
+    if s["t1"]==cap:
+        LOG.info("BTC_TARGET_CAP side=%s quote=%s atr=%s first=%s second=%s",d,q,atr,cap,s["t2"])
+
+
 def start(r,d):
     f=r["frames"]
     one=f["1m"]
@@ -47,7 +78,11 @@ def start(r,d):
     levels.extend(x for x in h.get("pivots",{}).get("above" if d==1 else "below",[]) if valid(x) and d*(x-q)>0)
     for zone in h.get("resistance" if d==1 else "support",[]):
         x=zone[0 if d==1 else 1]
-        if zone[3]=="contested" and valid(x) and d*(x-q)>0:levels.append(x)
+        if valid(x) and d*(x-q)>0:levels.append(x)
+    five=f.get("5m") or {}
+    extra=five.get(k)
+    if five.get("status")=="fresh" and valid(extra) and d*(extra-q)>0:
+        levels.append(extra)
     levels=sorted(set(levels),reverse=d<0)
     if not levels:return None
     targets=[round(x-d*q*.00015,1) for x in levels]
@@ -56,7 +91,9 @@ def start(r,d):
     ref=one.get("vwap20")
     if not valid(ref) or d*(q-ref)<=0:ref=q
     stop=round(ref-d*atr,1)
-    return dict(d=d,at=r["at"],stop=stop,t1=targets[0],t2=next((t for t in targets[1:] if d*(t-targets[0])>=atr),None),phase="wait")
+    plan=dict(d=d,at=r["at"],stop=stop,t1=targets[0],t2=next((t for t in targets[1:] if d*(t-targets[0])>=atr),None),phase="wait")
+    bound_targets(r,plan)
+    return plan
 
 LOG.info("IMPULSE_POLICY enabled=true closed_1_3_5=true conditional_only=true")
 
@@ -162,6 +199,7 @@ def early_turn(r):
 
 def assess(r,s,*,early=False):
     d=s["d"];q=r["quote"];now=r["at"];f=r["frames"]
+    bound_targets(r,s)
     stop=s["stop"];t=s["t1"];one=f["1m"]
     if now-s["at"]>=900:return "end","15분 관찰 만료"
     if not valid(one.get("atr14")) or not valid(q) or one.get("status")!="fresh" or not 0<=now-one["last_close_epoch"]<35:return "wait","최신 시세 확인 중"
