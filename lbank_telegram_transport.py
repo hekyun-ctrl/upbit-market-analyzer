@@ -37,7 +37,7 @@ def eligible_entry(message):
                 all(key in message for key in ("진입가:", "손절가:", "목표가1:")))
     return (any(header.startswith(f"[BTC {side} | {status}]")
                 for side in ("롱", "숏")
-                for status in (("조건부 진입 · 지지 압축","조건부 진입 · 지지 이탈 초기") if side=="숏" else ()) + ("조건부 진입 · 단기 돌파 · 15분 중립", "진입 조건 충족", "단기 전환 조건 충족 · 상위 추세 역방향"))
+                for status in (("조건부 진입 · 지지 압축","조건부 진입 · 지지 이탈 초기") if side=="숏" else ()) + ("조건부 · 저항 돌파 시","조건부 · 지지 이탈 시","조건부 진입 · 단기 돌파 · 15분 중립", "진입 조건 충족", "단기 전환 조건 충족 · 상위 추세 역방향"))
             and all(key in message for key in ("진입가 검토 ", "손절가·무효 ", "목표가 1차 ")))
 
 
@@ -64,7 +64,7 @@ def brief_entry(message):
             target+=" · 3차 "+third
     return "\n".join([header+" · "+expiry.split("까지")[0]+" KST까지",
         entry.replace("진입가 검토 ","진입가 "),stop.replace("손절가·무효 ","🛑 손절가 "),
-        target,"범위 밖 추격 금지 · 자동주문 없음"])
+        target,"미도달 시 무효 · 추격 금지 · 자동주문 없음" if "조건부 · " in header else "범위 밖 추격 금지 · 자동주문 없음"])
 
 
 def classify_telegram_status(code):

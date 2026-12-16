@@ -207,6 +207,11 @@ def early_turn(r):
 
 def assess(r,s,*,early=False):
     d=s["d"];q=r["quote"];now=r["at"];f=r["frames"]
+    trigger=s.get("trigger")
+    if trigger is not None:
+        if d*(trigger-q)<=0:return "end","trigger_passed"
+        q=trigger
+        r=dict(r,quote=q)
     bound_targets(r,s)
     stop=s["stop"];t=s["t1"];one=f["1m"]
     if now-s["at"]>=900:return "end","15분 관찰 만료"
@@ -228,7 +233,7 @@ def assess(r,s,*,early=False):
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
     if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
     if (one.get("volume_multiple") or 0)<1 or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
-    e=edge(r,d)
+    e=trigger if trigger is not None else edge(r,d)
     if not e:return "wait","호가 확인 중"
     worst=(ceil((e+d*min(10,one["atr14"]*.15))*10) if d>0 else floor((e+d*min(10,one["atr14"]*.15))*10))/10
     if d*(t-worst)<MIN_TARGET_DISTANCE:return "wait",f"호가 반영 후 {MIN_TARGET_DISTANCE}달러 미달"
@@ -246,6 +251,58 @@ def assess(r,s,*,early=False):
     third=f' / 3차 {s["t3"]:,.1f}' if s.get("t3") else ""
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
+
+def breakout_setup(r,state,direction):
+    """Conditional only: quote must still be on the near side of a closed 5m level."""
+    tr=r.get("trend") or {}
+    d=tr.get("center_direction")
+    if (d not in (-1,1) or direction not in (None,d) or r.get("signal_conflict")
+            or not tr.get("ready") or not r.get("ready") or tr.get("timing_direction")!=d
+            or tr.get("preferred_direction")==-d or tr.get("macro_direction")==-d
+            or tr.get("guard_reason") or tr.get("center_guard_reason")):
+        return None,"trend"
+    if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):
+        return None,"opposite"
+    f=r["frames"]
+    one=f["1m"]
+    atr=one.get("atr14")
+    q=r["quote"]
+    key="swing_high" if d==1 else "swing_low"
+    level=f["5m"].get(key)
+    if not all(valid(v) for v in (atr,q,level,one.get("close"),one.get("volume_multiple"))):
+        return None,"data"
+    if not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return None,"vwap"
+    if not 0<=d*(level-q)<=atr or d*(one["close"]-level)>0:
+        return None,"not_near"
+    for k,minimum in (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0)):
+        tf=tr.get("frames",{}).get(k,{})
+        score=tf.get("score")
+        if (f.get(k,{}).get("status")!="fresh" or not tf.get("ready") or
+                not isinstance(score,(int,float)) or not isfinite(score) or d*score<minimum):
+            return None,"alignment"
+    book=r.get("depth") or {}
+    bid,ask=book.get("bid"),book.get("ask")
+    if not (valid(bid) and valid(ask) and 0<ask-bid<=q*.0005 and edge(r,d)):
+        return None,"book"
+    h=r.get("history") or {}
+    if not all(k in h for k in ("support","resistance")):
+        return None,"history"
+    prev=state.get("break_notice") or {}
+    age=r["at"]-prev.get("at",-10000)
+    if age<900 or (age<3600 and prev.get("d")==d and abs(level-prev["level"])<atr):
+        return None,"cooldown"
+    raw=level+d*max(5,.15*atr,ask-bid)
+    trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
+    if d*(trigger-edge(r,d))<=0:return None,"already_crossed"
+    for zone in h["resistance" if d==1 else "support"]:
+        if zone[0]<=trigger<=zone[1]:return None,"inside_zone"
+    # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
+    plan=start(dict(r,quote=trigger),d)
+    if not plan:return None,"no_target"
+    plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
+    stage,msg=assess(r,plan)
+    return (plan,msg) if stage=="pass" else (None,msg)
+
 
 def hint(r,d):
     s=start(r,d)
@@ -305,20 +362,18 @@ def update(o,r,bars=()):
         if review["ctx"]:
             try:
                 ctx=review["ctx"]
-                cases.record(review["path"],ctx,review["decision"],review["side"] or ctx["side"],review.get("stop"),review.get("target"))
+                cases.record(review["path"],ctx,review["decision"],0 if review["decision"]=="conditional_sent" else (review["side"] or ctx["side"]),review.get("stop"),review.get("target"))
             except Exception:
                 LOG.exception("CASE_RECORD_FAILED")
 
 
-def _evaluate(o,r,bars,review):
+def _track(o,r,bars,key):
     state=o.last_move
     now=r["at"]
     one=r["frames"]["1m"]
-    direction=state.get("direction") if o.last_momentum_notice==now else None
-    conflict=r.get("signal_conflict",False)
-    s=state.get(KEY)
+    s=state.get(key)
     if s and s.get("phase")=="pass" and s.get("ack"):
-        review.update(decision="tracking",side=s["d"])
+
         # Only report levels seen after notification. Never infer an account fill.
         d=s["d"]
         stamp=datetime.fromtimestamp(s["passed"],KST).strftime("%H:%M:%S")
@@ -341,16 +396,41 @@ def _evaluate(o,r,bars,review):
         elif reverse:msg="중심·단기 추세 반전"
         else:return
         from lbank_telegram_transport import ENTRY_ONLY
-        ack=False if ENTRY_ONLY else o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
+        ack=False if ENTRY_ONLY or key!=KEY else o.sender(f"[BTC {label(d)} | {stamp} KST 신호] {msg}\n현재 {r['quote']:,.1f} · 체결 여부는 거래소에서 확인")
         LOG.info("FOLLOW300_RESULT signal=%s ack=%s",stamp,bool(ack))
-        if ENTRY_ONLY or ack:
+        if ENTRY_ONLY or key!=KEY or ack:
             if second and s.get("t3") and not (third or stop or reverse):
                 s.update(first=True,second=True,checked=now)
             elif target and s.get("t2") and not (second or third or stop or reverse):
                 s.update(first=True,checked=now)
-            else:state.pop(KEY,None)
+            else:state.pop(key,None)
             o.save_trend_state()
         return
+
+
+def _evaluate(o,r,bars,review):
+    state=o.last_move
+    now=r["at"]
+    one=r["frames"]["1m"]
+    direction=state.get("direction") if o.last_momentum_notice==now else None
+    conflict=r.get("signal_conflict",False)
+    s=state.get(KEY)
+    for key in list(state):
+        if isinstance(key,str) and key.startswith("follow_audit_"):
+            if now-state[key]["passed"]>86400:
+                state.pop(key)
+                o.save_trend_state()
+            else:
+                _track(o,r,bars,key)
+    if s and s.get("phase")=="pass" and s.get("ack"):
+        _track(o,r,bars,KEY)
+        if KEY not in state or now-s["passed"]<600:
+            review.update(decision="tracking",side=s["d"])
+            return
+        # Older notifications remain tracked independently of fresh candidates.
+        state["follow_audit_"+str(s["passed"])]=state.pop(KEY)
+        o.save_trend_state()
+        s=None
     if s and (s.get("phase")!="wait" or now-s["at"]>=900 or direction==-s["d"]):
         state.pop(KEY,None)
         o.save_trend_state()
@@ -414,6 +494,18 @@ def _evaluate(o,r,bars,review):
         except Exception:
             review["checks"]["pressure"]="invalid"
             LOG.exception("BTC_PRESSURE_ERROR")
+    if (stage!="pass" and (not s or (s["d"]==(r.get("trend") or {}).get("center_direction")
+            and msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"))):
+        candidate,detail=breakout_setup(r,state,direction)
+        review["checks"]["breakout"]="pass" if candidate else detail
+        if candidate:
+            s,stage,msg=candidate,"pass",detail
+    if stage=="pass":
+        for key,old in state.items():
+            if not isinstance(key,str) or not key.startswith("follow_audit_"):continue
+            if old["d"]!=s["d"] or abs(s["t1"]-old["t1"])<one["atr14"]:
+                review.update(decision="duplicate",side=s["d"])
+                return
     if not s:return
     review.update(decision=stage,side=s["d"])
     LOG.info("FOLLOW300 state=%s direction=%s reason=%s",stage,s["d"],msg if stage!="pass" else "qualified")
@@ -428,6 +520,9 @@ def _evaluate(o,r,bars,review):
         if s.get("pressure"):
             title="조건부 진입 · 지지 압축" if s["pressure"]["phase"]=="compression" else "조건부 진입 · 지지 이탈 초기"
             review["pressure_entry"]=True
+        if s.get("trigger"):
+            title="조건부 · 저항 돌파 시" if s["d"]==1 else "조건부 · 지지 이탈 시"
+            review["checks"]["trigger"]=s["trigger"]
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
         if s.get("pressure"):
@@ -454,6 +549,11 @@ def _evaluate(o,r,bars,review):
         if ack:
             if s.get("pressure"):state["pressure_sent"]=now
             state["follow_sent_minute"]=now//60
+            if s.get("trigger"):
+                state["break_notice"]=dict(at=now,d=s["d"],level=s["level"])
+                review["decision"]="conditional_sent"
+                o.save_trend_state()
+                return
             s.update(phase="pass",passed=now,ack=True)
             state[KEY]=s
     o.save_trend_state()
