@@ -6,6 +6,7 @@ import lbank_decision as decision_v2
 import lbank_pressure as pressure
 import lbank_hist_flow as hist_flow
 import lbank_priority
+import lbank_transition
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -270,11 +271,15 @@ def assess(r,s,*,early=False):
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
-def breakout_setup(r,state,direction,*,ranked=False):
+def breakout_setup(r,state,direction,*,ranked=False,transition=False):
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
-    if (d not in (-1,1) or direction not in (None,d) or r.get("signal_conflict")
+    if transition:
+        prepared,reason=lbank_transition.prepare(r,direction)
+        if not prepared:return None,reason
+        r,d,why=prepared
+    elif (d not in (-1,1) or direction not in (None,d) or r.get("signal_conflict")
             or not tr.get("ready") or not r.get("ready") or tr.get("timing_direction")!=d
             or tr.get("preferred_direction")==-d or tr.get("macro_direction")==-d
             or tr.get("guard_reason") or tr.get("center_guard_reason")):
@@ -286,18 +291,21 @@ def breakout_setup(r,state,direction,*,ranked=False):
     atr=one.get("atr14")
     q=r["quote"]
     key="swing_high" if d==1 else "swing_low"
-    level=f["1m" if ranked else "5m"].get(key)
+    level=f["1m" if ranked or transition else "5m"].get(key)
+    if transition:
+        level=lbank_transition.boundary(r,d,level)
+        if level is None:return None,"distant_zone"
     if not all(valid(v) for v in (atr,q,level,one.get("close"),one.get("volume_multiple"))):
         return None,"data"
     if not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return None,"vwap"
     if not 0<=d*(level-q)<=atr or d*(one["close"]-level)>0:
         return None,"not_near"
-    limits=(("1m",0),("3m",0),("5m",1),("15m",1),("1h",0)) if ranked else (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0))
+    limits=(("1m",0),("3m",0),("5m",1),("15m",1),("1h",0)) if ranked or transition else (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0))
     for k,minimum in limits:
         tf=tr.get("frames",{}).get(k,{})
         score=tf.get("score")
         if (f.get(k,{}).get("status")!="fresh" or not tf.get("ready") or
-                not isinstance(score,(int,float)) or not isfinite(score) or d*score<minimum):
+                not isinstance(score,(int,float)) or not isfinite(score) or (not transition and d*score<minimum)):
             return None,"alignment"
     book=r.get("depth") or {}
     bid,ask=book.get("bid"),book.get("ask")
@@ -320,11 +328,12 @@ def breakout_setup(r,state,direction,*,ranked=False):
     for zone in h["resistance" if d==1 else "support"]:
         if zone[0]<=trigger<=zone[1]:return None,"inside_zone"
     # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
+    if transition:r=lbank_transition.after_trigger(r,d,trigger,why)
     plan=start(dict(r,quote=trigger),d)
     if not plan:return None,"no_target"
-    if ranked:plan["priority"]=why
+    if ranked or transition:plan["priority"]=why
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
-    stage,msg=assess(r,plan)
+    stage,msg=assess(r,plan,early=transition)
     return (plan,msg) if stage=="pass" else (None,msg)
 
 
@@ -454,12 +463,19 @@ def _evaluate(o,r,bars,review):
                 _track(o,r,bars,key)
     if s and s.get("phase")=="pass" and s.get("ack"):
         _track(o,r,bars,KEY)
-        if KEY not in state or now-s["passed"]<600:
+        if now-s["passed"]<600 and KEY in state:
+            # Evaluate reversals even during duplicate suppression. Do not
+            # send contradictory signals while the previous one is active.
+            candidate,reason=breakout_setup(r,state,direction,transition=True)
+            review["checks"]["transition"]="active_cooldown" if candidate else reason
             review.update(decision="tracking",side=s["d"])
             return
-        # Older notifications remain tracked independently of fresh candidates.
-        state["follow_audit_"+str(s["passed"])]=state.pop(KEY)
-        o.save_trend_state()
+        if KEY not in state and now-s["passed"]<600 and (r.get("trend") or {}).get("structural_direction")!=-s["d"]:
+            review.update(decision="tracking",side=s["d"])
+            return
+        if KEY in state:
+            state["follow_audit_"+str(s["passed"])]=state.pop(KEY)
+            o.save_trend_state()
         s=None
     if s and (s.get("phase")!="wait" or now-s["at"]>=900 or direction==-s["d"]):
         state.pop(KEY,None)
@@ -533,10 +549,22 @@ def _evaluate(o,r,bars,review):
             review["checks"]["priority"]=candidate["priority"] if candidate else detail
         if candidate:
             s,stage,msg=candidate,"pass",detail
+    if stage!="pass" and (not s or (s["d"]==(r.get("trend") or {}).get("structural_direction")
+            and (msg in ("상위 추세 확인 중","5·15분 추세 확인 중","1·3분 방향 미일치")
+                 or msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"))):
+        candidate,detail=breakout_setup(r,state,direction,transition=True)
+        review["checks"]["transition"]=candidate["priority"] if candidate else detail
+        if candidate:
+            s,stage,msg=candidate,"pass",detail
     if stage=="pass":
         for key,old in state.items():
             if not isinstance(key,str) or not key.startswith("follow_audit_"):continue
-            if old["d"]!=s["d"] or abs(s["t1"]-old["t1"])<one["atr14"]:
+            reverse=old["d"]!=s["d"]
+            fresh_turn=(s.get("priority") or {}).get("transition") and s.get("trigger")
+            aligned=(r.get("trend") or {}).get("timing_direction")==s["d"] and (
+                (r.get("trend") or {}).get("structural_direction")==s["d"])
+            if (now-old["passed"]<600 or (reverse and not (fresh_turn or aligned))
+                    or (not reverse and abs(s["t1"]-old["t1"])<one["atr14"])):
                 review.update(decision="duplicate",side=s["d"])
                 return
     if not s:return
