@@ -359,6 +359,12 @@ def update(o,r,bars=()):
             decision_v2.audit(r,review,sys.modules[__name__])
         except Exception:
             LOG.exception("BTC_DECISION_FAILED")
+        try:
+            if bars and r.get("history"):
+                import lbank_retest_study
+                lbank_retest_study.observe(o,r,bars)
+        except Exception:
+            LOG.exception("BTC_RETEST_PAPER_ERROR")
         if review["ctx"]:
             try:
                 ctx=review["ctx"]
