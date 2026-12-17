@@ -6,6 +6,7 @@ import lbank_fast_watch as fast
 import lbank_follow as follow
 import lbank_hist_flow as hist_flow
 import lbank_priority
+import lbank_quiet
 import lbank_decision
 import lbank_history as history
 import math
@@ -162,6 +163,10 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
     result={"policy":POLICY,"at":int(at),"quote":quote,"formal_entry":False,
             "orders":False,"frames":{k:indicators(v) for k,v in snap["intervals"].items()},
             "missing":["signed_trade_flow","settled_funding"],"plans":[],"priority":[]}
+    minute=result["frames"].get("1m",{})
+    if minute.get("count",0)>=26:
+        minute["volume_window"]=lbank_quiet.window(snap["intervals"]["1m"]["bars"][-26:])
+        LOG.info("BTC_VOLUME_WINDOW count=%d ratio=%s",len(minute["volume_window"]),minute.get("volume_multiple"))
     result["funding_forecast"]=market.get("fundingRate")
     result["open_interest"]=None
     # The documented public response has no verified OI field/unit.

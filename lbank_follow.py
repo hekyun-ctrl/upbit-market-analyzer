@@ -251,7 +251,9 @@ def assess(r,s,*,early=False):
         if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
     if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
-    if (one.get("volume_multiple") or 0)<1 or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
+    quiet=early and ranked and s["priority"].get("transition") and s["priority"].get("quiet") in ("pullback","compression")
+    floor_volume=.20 if quiet else 1
+    if not valid(one.get("volume_multiple")) or one["volume_multiple"]<floor_volume or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
     e=trigger if trigger is not None else edge(r,d)
     if not e:return "wait","호가 확인 중"
     worst=(ceil((e+d*min(10,one["atr14"]*.15))*10) if d>0 else floor((e+d*min(10,one["atr14"]*.15))*10))/10
@@ -294,6 +296,9 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
     level=f["1m" if ranked or transition else "5m"].get(key)
     if transition:
         level=lbank_transition.boundary(r,d,level)
+        if why.get("quiet"):
+            review_level="near" if level is not None else "distant"
+            LOG.info("BTC_QUIET_SETUP kind=%s side=%s ratio=%.3f level=%s",why["quiet"],d,one["volume_multiple"],review_level)
         if level is None:return None,"distant_zone"
     if not all(valid(v) for v in (atr,q,level,one.get("close"),one.get("volume_multiple"))):
         return None,"data"

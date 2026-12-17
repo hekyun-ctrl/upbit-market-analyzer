@@ -1,6 +1,7 @@
 """Closed-candle transition evidence for a conditional trigger only."""
 from math import isfinite
 import lbank_priority
+import lbank_quiet
 
 
 def prepare(r, direction):
@@ -36,7 +37,10 @@ def prepare(r, direction):
                (one.get("atr14"),one.get("close"),one.get("vwap20"),r.get("quote"),one.get("volume_multiple"))):
         return None,"data"
     if min(d*(p-one["vwap20"]) for p in (one["close"],r["quote"]))<=0:return None,"vwap"
-    if one["volume_multiple"]<1.25:return None,"volume"
+    quiet=None
+    if one["volume_multiple"]<1.25:
+        quiet=lbank_quiet.qualify(r,d,scores)
+        if not quiet:return None,"volume"
     wt=one.get("wt") or {}
     if wt.get("cross")==-d and wt.get("extreme"):return None,"opposite_extreme"
     if any((frames[k].get("macd") or {}).get("div")==-d for k in ("3m","5m")):
@@ -47,14 +51,14 @@ def prepare(r, direction):
         return isinstance(v,(int,float)) and isfinite(v) and d*v>0
     burst=(one["volume_multiple"]>=1.5 and agrees("1m") and agrees("3m")
            and min(scores["1m"],scores["3m"])>=2)
-    if not ranked and not burst:return None,"momentum"
+    if not ranked and not burst and not quiet:return None,"momentum"
     if center==-d or scores["1h"]<0:
         if not (burst and h["pressure_of_7"]>=6 and min(scores["5m"],scores["15m"])>=3):
             return None,"countertrend"
     if not ranked:
         ranked=r
         detail=dict(thin=[])
-    return (ranked,d,dict(detail,burst=burst,transition=True)),None
+    return (ranked,d,dict(detail,burst=burst,transition=True,quiet=quiet)),None
 
 
 def boundary(r,d,level):
