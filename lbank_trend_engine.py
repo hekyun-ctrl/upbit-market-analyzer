@@ -4,6 +4,7 @@ remains unknown. No private API, orders, leverage changes or formal signals.
 """
 import math
 import statistics
+from lbank_hist_flow import zone as macd_zone
 from lbank_trend_guard import guard_trend, macro_reference, apply_center_guard
 
 import os
@@ -84,9 +85,10 @@ def frame_evidence(rows):
     bb=[statistics.mean(c[-20:]),statistics.mean(c[-23:-3])]
     width=[4*statistics.pstdev(c[-20:]),4*statistics.pstdev(c[-23:-3])]
     ichi=ichimoku(rows); dm=dmi(rows)
+    regime=macd_zone(mac[-1],sig[-1])
     votes={
         "ma":direction(e9[-1]-e21[-1]) if direction(e9[-1]-e21[-1])==direction(slope(e9)) else 0,
-        "macd":direction(hist[-1]) if direction(hist[-1])==direction(mac[-1]-mac[-2]) else 0,
+        "macd":regime,
         "bb":direction(bb[0]-bb[1]) if direction(c[-1]-bb[0])==direction(bb[0]-bb[1]) else 0,
         "ichimoku":direction(ichi["tenkan"]-ichi["kijun"]),
         "dmi":direction(dm["spread"])
@@ -101,7 +103,7 @@ def frame_evidence(rows):
                   score=sum(votes.values()),ema9=e9[-1],ema21=e21[-1],
                   ema50=e50[-1] if e50 else None,ema200=e200[-1] if e200 else None,
                   ema9_slope=slope(e9),ema21_slope=slope(e21),
-                  macd_line=mac[-1],macd_hist=hist[-1],
+                  macd_line=mac[-1],macd_signal=sig[-1],macd_zone=regime,macd_hist=hist[-1],
                   macd_line_slope=slope(mac),macd_hist_slope=slope(hist),
                   bb_mid=bb[0],bb_mid_slope=bb[0]-bb[1],bb_width=width[0],bb_width_slope=width[0]-width[1],
                   ichimoku=ichi,dmi=dm,cloud_ready=ichi["cloud_b"] is not None,

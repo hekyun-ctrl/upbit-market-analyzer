@@ -205,8 +205,7 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
         if f["ema_direction"] is not None: votes["ema"]=f["ema_direction"]
         if rs["9"] is not None: votes["rsi9"]=1 if rs["9"]>55 else -1 if rs["9"]<45 else 0
         if mac is not None:
-            sign=1 if mac["hist"]>0 else -1 if mac["hist"]<0 else 0
-            votes["macd"]=mac.get("sustained") or (0 if mac.get("toward") else sign)
+            votes["macd"]=hist_flow.timing_vote(mac)
         if f["vwap20"] is not None: votes["vwap20"]=1 if close>f["vwap20"] else -1 if close<f["vwap20"] else 0
         if f["bb"] is not None: votes["bb_mid"]=1 if close>f["bb"][1] else -1 if close<f["bb"][1] else 0
         if f["divergence"] in ("bullish","bearish"): votes["divergence"]=1 if f["divergence"]=="bullish" else -1

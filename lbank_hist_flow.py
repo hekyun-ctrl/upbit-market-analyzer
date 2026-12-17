@@ -2,6 +2,21 @@
 from math import isfinite
 
 
+def zone(line,signal):
+    """Slow trend context, separate from the sign of line minus signal."""
+    if not all(isinstance(x,(float,int)) and isfinite(x) for x in (line,signal)):
+        return 0
+    return 1 if min(line,signal)>0 else -1 if max(line,signal)<0 else 0
+
+
+def timing_vote(mac):
+    sign=(mac["hist"]>0)-(mac["hist"]<0)
+    momentum=mac.get("sustained") or (0 if mac.get("toward") else sign)
+    context=zone(mac.get("line"),mac.get("signal"))
+    # A correction does not by itself confirm an opposite trend.
+    return 0 if momentum*context<0 else momentum
+
+
 def flow(values):
     if len(values)<3 or not all(isfinite(x) for x in values[-3:]):
         return {}
@@ -19,6 +34,7 @@ def evidence(mac,rows,ema,pivots):
         return None
     h=[mac[i-1]-ema(mac[:i],9) for i in range(9,len(mac)+1)]
     result=dict(line=mac[-1],signal=ema(mac,9),hist=h[-1],**flow(h))
+    result["zone"]=zone(result["line"],result["signal"])
     # Confirm price pivots with two later closes. Align histogram by candle.
     recent=rows[-len(h):]
     div=0

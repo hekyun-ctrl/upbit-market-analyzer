@@ -237,6 +237,12 @@ def assess(r,s,*,early=False):
     if tr.get("center_direction")==-d and vote("15m")<=-3:return "end","15분·중심 추세 반대"
     if all((f.get(k,{}).get("macd") or {}).get("sustained")==-d for k in ("5m","15m")):
         return "wait","5·15분 MACD 동반 약화"
+    # Do not enter on zero-line context while both faster frames deteriorate.
+    def adverse(k):
+        m=f[k].get("macd") or {}
+        return (m.get("zone")==d and d*m.get("hist",0)<0 and d*m.get("delta",0)<0)
+    if adverse("5m") and adverse("15m"):
+        return "wait","5·15분 MACD 역방향 격차 확대"
     if min(vote("1m"),vote("3m"))<1:return "wait","1·3분 방향 미일치"
     if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
