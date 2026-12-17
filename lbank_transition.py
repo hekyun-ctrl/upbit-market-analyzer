@@ -9,8 +9,14 @@ def prepare(r, direction):
     tr=r.get("trend") or {}
     d=tr.get("structural_direction")
     center=tr.get("center_direction")
+    # Direction has not yet been seeded after a reset. Only consider a
+    # future breakout, never alter the trend state or bypass invalidation.
+    unseeded=(d==0 and center==0 and tr.get("timing_direction")==0
+              and tr.get("preferred_direction")==0 and not tr.get("guard_reason")
+              and not tr.get("center_guard_reason") and tr.get("phase")=="undetermined")
+    if unseeded:d=(r.get("history") or {}).get("direction")
     if (d not in (-1,1) or direction not in (None,d) or center not in (-1,0,1)
-            or tr.get("timing_direction")!=d or tr.get("macro_direction")==-d
+            or (not unseeded and tr.get("timing_direction")!=d) or tr.get("macro_direction")==-d
             or tr.get("preferred_direction")==-d or tr.get("opposite_evidence",0)
             or not tr.get("ready") or not r.get("ready") or r.get("signal_conflict")):
         return None,"structure"
@@ -52,6 +58,10 @@ def prepare(r, direction):
         return isinstance(v,(int,float)) and isfinite(v) and d*v>0
     burst=(one["volume_multiple"]>=1.5 and agrees("1m") and agrees("3m")
            and min(scores["1m"],scores["3m"])>=2)
+    if unseeded and not (burst and h["pressure_of_7"]>=6 and
+                         min(scores["5m"],scores["15m"])>=3 and
+                         tr.get("macro_reference_direction")!=-d):
+        return None,"unseeded_weak"
     if not ranked and not burst and not quiet:return None,"momentum"
     if center==-d or scores["1h"]<0:
         if not (burst and h["pressure_of_7"]>=6 and min(scores["5m"],scores["15m"])>=3):
@@ -59,7 +69,7 @@ def prepare(r, direction):
     if not ranked:
         ranked=r
         detail=dict(thin=[])
-    return (ranked,d,dict(detail,burst=burst,transition=True,quiet=quiet)),None
+    return (ranked,d,dict(detail,unseeded=unseeded,burst=burst,transition=True,quiet=quiet)),None
 
 
 def boundary(r,d,level):

@@ -11,6 +11,7 @@ import lbank_alert_audit as alerts
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
+LOG.info("BTC_STACKED_BREAK_V1 conditional_only=true")
 MIN_TARGET_DISTANCE = 200
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
@@ -303,6 +304,18 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
         for z in sorted(zones,key=lambda z:d*z[0]):
             if z[0]<=level+d*max(5,.15*atr)<=z[1]:
                 level=z[1 if d==1 else 0]
+    # If a nearby swing would immediately invalidate the projected room,
+    # require a break of the outer level too, then price the entire plan again.
+    original_level=level
+    if all(valid(v) for v in (q,level,atr,one.get("close"))) and 0<=d*(level-q)<=atr and d*(level-one["close"])>=0:
+        nearby=[f.get(k,{}).get(key) for k in ("5m","15m")]
+        nearby.extend(((r.get("history") or {}).get("pivots") or {}).get("above" if d==1 else "below",[]))
+        for v in nearby:
+            if valid(v) and d*(v-level)>0 and d*(v-q)<=atr:
+                level=v
+        if level!=original_level and not transition:
+            level=lbank_transition.boundary(r,d,level)
+            if level is None:return None,"distant_zone"
     if transition:
         level=lbank_transition.boundary(r,d,level)
         if why.get("quiet"):
@@ -348,6 +361,10 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
     if d*(q-plan["stop"])<=0:return None,"pre_invalid"
     stage,msg=assess(r,plan,early=transition)
+    if stage!="pass" and d*(plan["t1"]-trigger)<MIN_TARGET_DISTANCE:
+        LOG.info("BTC_ROOM_CHECK at=%s side=%s trigger=%s target=%s stop=%s distance=%.1f unseeded=%s",r["at"],d,trigger,plan["t1"],plan["stop"],d*(plan["t1"]-trigger),bool(transition and why.get("unseeded")))
+    if level!=original_level:
+        LOG.info("BTC_OUTER_LEVEL side=%s original=%s level=%s trigger=%s result=%s",d,original_level,level,trigger,stage)
     return (plan,msg) if stage=="pass" else (None,msg)
 
 

@@ -57,3 +57,31 @@ class AlertReview(unittest.TestCase):
         rows.pop(360)
         with self.assertNoLogs("btc_alert_audit"):
             audit.missed_window(rows,events,600)
+
+    def test_stacked_swing(self):
+        for d in (1,-1):
+            r=near(d)
+            key="swing_high" if d==1 else "swing_low"
+            r["frames"]["15m"][key]=45000+55*d
+            r["history"]["pivots"]={"above" if d==1 else "below":[45000+450*d]}
+            plan,_=f.breakout_setup(r,{},None)
+            self.assertGreater(d*(plan["trigger"]-45000),55)
+            self.assertGreater(d*(plan["t1"]-plan["trigger"]),200)
+            r["frames"]["15m"][key]=45000+120*d
+            self.assertIsNone(f.breakout_setup(r,{},None)[0])
+
+    def test_unseeded_only_strong_future_break(self):
+        from test_lbank_transition import fixture
+        for d in (1,-1):
+            r=fixture(d)
+            t=r["trend"]
+            t.update(structural_direction=0,timing_direction=0,preferred_direction=0,
+                     guard_reason=None,center_guard_reason=None,phase="undetermined")
+            plan,_=f.breakout_setup(r,{},None,transition=True)
+            self.assertGreater(d*(plan["trigger"]-r["quote"]),0)
+            self.assertEqual(t["timing_direction"],0)
+            for k,v in [("guard_reason","quote_structure_breach"),("macro_reference_direction",-d),
+                        ("phase","invalidated"),("opposite_evidence",1)]:
+                self.assertIsNone(f.breakout_setup(dict(r,trend={**t,k:v}),{},None,transition=True)[0])
+            r["frames"]["1m"]["volume_multiple"]=1
+            self.assertIsNone(f.breakout_setup(r,{},None,transition=True)[0])
