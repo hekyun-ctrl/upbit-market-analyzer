@@ -5,6 +5,7 @@ import logging, sys
 import lbank_decision as decision_v2
 import lbank_pressure as pressure
 import lbank_hist_flow as hist_flow
+import lbank_priority
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -243,8 +244,10 @@ def assess(r,s,*,early=False):
         return (m.get("zone")==d and d*m.get("hist",0)<0 and d*m.get("delta",0)<0)
     if adverse("5m") and adverse("15m"):
         return "wait","5·15분 MACD 역방향 격차 확대"
-    if min(vote("1m"),vote("3m"))<1:return "wait","1·3분 방향 미일치"
-    if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
+    ranked=s.get("priority") and trigger is not None
+    if not ranked:
+        if min(vote("1m"),vote("3m"))<1:return "wait","1·3분 방향 미일치"
+        if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
     if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
     if (one.get("volume_multiple") or 0)<1 or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
@@ -267,7 +270,7 @@ def assess(r,s,*,early=False):
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
-def breakout_setup(r,state,direction):
+def breakout_setup(r,state,direction,*,ranked=False):
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
@@ -283,13 +286,14 @@ def breakout_setup(r,state,direction):
     atr=one.get("atr14")
     q=r["quote"]
     key="swing_high" if d==1 else "swing_low"
-    level=f["5m"].get(key)
+    level=f["1m" if ranked else "5m"].get(key)
     if not all(valid(v) for v in (atr,q,level,one.get("close"),one.get("volume_multiple"))):
         return None,"data"
     if not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return None,"vwap"
     if not 0<=d*(level-q)<=atr or d*(one["close"]-level)>0:
         return None,"not_near"
-    for k,minimum in (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0)):
+    limits=(("1m",0),("3m",0),("5m",1),("15m",1),("1h",0)) if ranked else (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0))
+    for k,minimum in limits:
         tf=tr.get("frames",{}).get(k,{})
         score=tf.get("score")
         if (f.get(k,{}).get("status")!="fresh" or not tf.get("ready") or
@@ -302,6 +306,10 @@ def breakout_setup(r,state,direction):
     h=r.get("history") or {}
     if not all(k in h for k in ("support","resistance")):
         return None,"history"
+    if ranked:
+        if max(d*tr["frames"][k]["score"] for k in ("1m","3m"))<2:return None,"timing"
+        r,why=lbank_priority.rank(r,d)
+        if not r:return None,why
     prev=state.get("break_notice") or {}
     age=r["at"]-prev.get("at",-10000)
     if age<900 or (age<3600 and prev.get("d")==d and abs(level-prev["level"])<atr):
@@ -314,6 +322,7 @@ def breakout_setup(r,state,direction):
     # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
     plan=start(dict(r,quote=trigger),d)
     if not plan:return None,"no_target"
+    if ranked:plan["priority"]=why
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
     stage,msg=assess(r,plan)
     return (plan,msg) if stage=="pass" else (None,msg)
@@ -519,6 +528,9 @@ def _evaluate(o,r,bars,review):
             and msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"))):
         candidate,detail=breakout_setup(r,state,direction)
         review["checks"]["breakout"]="pass" if candidate else detail
+        if not candidate:
+            candidate,detail=breakout_setup(r,state,direction,ranked=True)
+            review["checks"]["priority"]=candidate["priority"] if candidate else detail
         if candidate:
             s,stage,msg=candidate,"pass",detail
     if stage=="pass":

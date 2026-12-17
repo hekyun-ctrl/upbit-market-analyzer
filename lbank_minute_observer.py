@@ -5,6 +5,7 @@ import lbank_move_alert as move
 import lbank_fast_watch as fast
 import lbank_follow as follow
 import lbank_hist_flow as hist_flow
+import lbank_priority
 import lbank_decision
 import lbank_history as history
 import math
@@ -101,6 +102,7 @@ def indicators(data):
         fib_from_low={str(f):lo+(hi-lo)*f for f in (.236,.382,.5,.618,.786)},
         ema_direction=(1 if es["9"]>es["21"] else -1 if es["9"]<es["21"] else 0)
             if es["9"] is not None and es["21"] is not None else None)
+    out.update(lbank_priority.indicators(rows))
     out.update(lbank_decision.extra(rows,rs["14"]))
     return out
 
@@ -168,6 +170,7 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
     if book is None: result["missing"].append("depth")
     if result["funding_forecast"] is None: result["missing"].append("current_funding")
     frames=result["frames"]
+    LOG.info("BTC_PRIORITY_V1 wt1m=%s ppo3m=%s",frames["1m"].get("wt"),frames["3m"].get("ppo"))
     for k,f in frames.items():
         if f.get("ema",{}).get("200") is None: result["missing"].append(k+"_EMA200")
     one_data,five_data=snap["intervals"]["1m"],snap["intervals"]["5m"]
