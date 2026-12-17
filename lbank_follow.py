@@ -7,6 +7,7 @@ import lbank_pressure as pressure
 import lbank_hist_flow as hist_flow
 import lbank_priority
 import lbank_transition
+import lbank_alert_audit as alerts
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -286,14 +287,22 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
             or tr.get("preferred_direction")==-d or tr.get("macro_direction")==-d
             or tr.get("guard_reason") or tr.get("center_guard_reason")):
         return None,"trend"
-    if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):
-        return None,"opposite"
+    veto,fade=alerts.opposing(r,d)
+    if veto:return None,"opposite"
     f=r["frames"]
     one=f["1m"]
     atr=one.get("atr14")
     q=r["quote"]
     key="swing_high" if d==1 else "swing_low"
     level=f["1m" if ranked or transition else "5m"].get(key)
+    if fade and valid(level):level=max(level,fade)
+    if not transition and valid(level) and valid(atr) and valid(q) and 0<=d*(level-q)<=atr:
+        # If the proposed price is inside a band, require its far edge plus
+        # buffer. Never remove the obstacle or buy/sell inside the band.
+        zones=(r.get("history") or {}).get("resistance" if d==1 else "support",[])
+        for z in sorted(zones,key=lambda z:d*z[0]):
+            if z[0]<=level+d*max(5,.15*atr)<=z[1]:
+                level=z[1 if d==1 else 0]
     if transition:
         level=lbank_transition.boundary(r,d,level)
         if why.get("quiet"):
@@ -324,8 +333,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
         r,why=lbank_priority.rank(r,d)
         if not r:return None,why
     prev=state.get("break_notice") or {}
-    age=r["at"]-prev.get("at",-10000)
-    if age<900 or (age<3600 and prev.get("d")==d and abs(level-prev["level"])<atr):
+    if alerts.cooldown(prev,r["at"],d,level,atr):
         return None,"cooldown"
     raw=level+d*max(5,.15*atr,ask-bid)
     trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
@@ -338,6 +346,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
     if not plan:return None,"no_target"
     if ranked or transition:plan["priority"]=why
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
+    if d*(q-plan["stop"])<=0:return None,"pre_invalid"
     stage,msg=assess(r,plan,early=transition)
     return (plan,msg) if stage=="pass" else (None,msg)
 
@@ -458,6 +467,7 @@ def _evaluate(o,r,bars,review):
     one=r["frames"]["1m"]
     direction=state.get("direction") if o.last_momentum_notice==now else None
     conflict=r.get("signal_conflict",False)
+    if alerts.observe(state,one,bars):o.save_trend_state()
     s=state.get(KEY)
     for key in list(state):
         if isinstance(key,str) and key.startswith("follow_audit_"):
@@ -489,7 +499,9 @@ def _evaluate(o,r,bars,review):
     if conflict:
         review["decision"]="conflict"
         return
-    if state.get("follow_sent_minute")==now//60:return
+    if state.get("follow_sent_minute")==now//60:
+        review["decision"]="duplicate"
+        return
     if not s and direction in (-1,1):
         s=start(r,direction)
         if s:state[KEY]=s
@@ -545,8 +557,13 @@ def _evaluate(o,r,bars,review):
         except Exception:
             review["checks"]["pressure"]="invalid"
             LOG.exception("BTC_PRESSURE_ERROR")
+    # A new conditional plan has its own trigger, stop and worst-price cost
+    # calculation. A rejected market entry cannot supply any of its prices.
+    room_rejection=msg in (f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만",
+        f"호가 반영 후 {MIN_TARGET_DISTANCE}달러 미달",
+        f"예상 순손익비 {RR_FLOOR} 미달","목표 앞 주요 매물대 확인")
     if (stage!="pass" and (not s or (s["d"]==(r.get("trend") or {}).get("center_direction")
-            and msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"))):
+            and room_rejection))):
         candidate,detail=breakout_setup(r,state,direction)
         review["checks"]["breakout"]="pass" if candidate else detail
         if not candidate:
@@ -556,12 +573,17 @@ def _evaluate(o,r,bars,review):
             s,stage,msg=candidate,"pass",detail
     if stage!="pass" and (not s or (s["d"]==(r.get("trend") or {}).get("structural_direction")
             and (msg in ("상위 추세 확인 중","5·15분 추세 확인 중","1·3분 방향 미일치")
-                 or msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"))):
+                 or room_rejection))):
         candidate,detail=breakout_setup(r,state,direction,transition=True)
         review["checks"]["transition"]=candidate["priority"] if candidate else detail
         if candidate:
             s,stage,msg=candidate,"pass",detail
     if stage=="pass":
+        prev=state.get("break_notice") or {}
+        if prev and 0<=now-prev["at"]<60:
+            review.update(decision="duplicate",side=s["d"])
+            review["checks"]["duplicate"]="conditional_still_valid"
+            return
         for key,old in state.items():
             if not isinstance(key,str) or not key.startswith("follow_audit_"):continue
             reverse=old["d"]!=s["d"]
@@ -618,7 +640,7 @@ def _evaluate(o,r,bars,review):
             if s.get("pressure"):state["pressure_sent"]=now
             state["follow_sent_minute"]=now//60
             if s.get("trigger"):
-                state["break_notice"]=dict(at=now,d=s["d"],level=s["level"])
+                state["break_notice"]=alerts.notice(state.get("break_notice"),now,s)
                 review["decision"]="conditional_sent"
                 o.save_trend_state()
                 return

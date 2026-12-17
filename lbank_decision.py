@@ -1,4 +1,5 @@
 """BTC evidence and paired paper outcomes. Never submits orders or messages."""
+import lbank_alert_audit
 import json, logging, math, os, shutil, sqlite3
 from contextlib import closing
 
@@ -61,7 +62,7 @@ def audit(r,review,follow):
     ctx=review.get("ctx")
     d=info["bias"]
     one=r["frames"]["1m"]
-    info.update(t=one.get("last_close_epoch"),price=r["quote"],state=review["decision"],
+    info.update(audit_version=1,t=one.get("last_close_epoch"),price=r["quote"],state=review["decision"],
                 refresh=review.get("refresh",False),side=review["side"],checks=review.get("checks",{}),patterns=ctx["tags"] if ctx else None,
                 stop=review.get("stop"),target=review.get("target"),paper=0)
     if review.get("pressure"):
@@ -119,6 +120,8 @@ def save(path,info,bars):
             for tab in ("paired_v2","outcomes_v2"):
                 db.execute("DELETE FROM "+tab+" WHERE t<?",(t-14*86400,))
         db.execute("INSERT OR IGNORE INTO paired_v2 VALUES(?,?)",(t,json.dumps(info,ensure_ascii=False)))
+        recent=db.execute("SELECT t,data FROM paired_v2 WHERE t>=? AND t<? ORDER BY t",(t-600,t-300))
+        lbank_alert_audit.missed_window(rows,[(ts,json.loads(blob)) for ts,blob in recent],t)
         for n in WINDOWS:
             due=t-(n+1)*60
             for at,data in db.execute("""SELECT t,data FROM paired_v2 p WHERE t BETWEEN ? AND ?

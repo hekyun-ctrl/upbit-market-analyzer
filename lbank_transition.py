@@ -1,6 +1,7 @@
 """Closed-candle transition evidence for a conditional trigger only."""
 from math import isfinite
 import lbank_priority
+import lbank_alert_audit as audit
 import lbank_quiet
 
 
@@ -16,7 +17,7 @@ def prepare(r, direction):
     allowed=(None,"center_unconfirmed","center_countertrend","countertrend_not_confirmed")
     if any(tr.get(k) not in allowed for k in ("guard_reason","center_guard_reason")):
         return None,"hard_guard"
-    if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):
+    if audit.opposing(r,d)[0]:
         return None,"opposite"
     frames=r["frames"]
     scores={}
