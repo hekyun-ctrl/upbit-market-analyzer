@@ -11,6 +11,7 @@ import lbank_alert_audit as alerts
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
+LOG.info("BTC_STAIRS_V1 conditional_only=true")
 LOG.info("BTC_STACKED_BREAK_V1 conditional_only=true")
 MIN_TARGET_DISTANCE = 200
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
@@ -253,7 +254,7 @@ def assess(r,s,*,early=False):
         if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
     if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
-    quiet=early and ranked and s["priority"].get("transition") and s["priority"].get("quiet") in ("pullback","compression")
+    quiet=early and ranked and s["priority"].get("transition") and s["priority"].get("quiet") in ("pullback","compression","stairs")
     floor_volume=.20 if quiet else 1
     if not valid(one.get("volume_multiple")) or one["volume_multiple"]<floor_volume or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
     e=trigger if trigger is not None else edge(r,d)
@@ -275,11 +276,69 @@ def assess(r,s,*,early=False):
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
-def breakout_setup(r,state,direction,*,ranked=False,transition=False):
+def stairs_setup(r,state,direction):
+    """Trend continuation on a shallow pullback, conditional trigger only."""
+    tr=r.get("trend") or {}
+    tf=tr.get("frames",{})
+    f=r["frames"]
+    if not tr.get("ready") or not r.get("ready") or r.get("signal_conflict"):return None,"data"
+    scores={}
+    for k in ("1m","3m","5m","15m","1h"):
+        v=tf.get(k,{})
+        s=v.get("score")
+        if not v.get("ready") or f.get(k,{}).get("status")!="fresh" or not isinstance(s,(float,int)) or not isfinite(s):return None,"data"
+        scores[k]=s
+    d=1 if scores["15m"]>0 else -1
+    if min(d*scores["5m"],d*scores["15m"])<2 or d*scores["1h"]<1:return None,"higher"
+    if (direction not in (None,d) or tr.get("center_direction") not in (0,d)
+        or tr.get("macro_direction")==-d or tr.get("preferred_direction")==-d
+        or tr.get("timing_direction")==-d or tr.get("phase")=="invalidated"
+        or tr.get("center_guard_reason") not in (None,"center_unconfirmed")):return None,"conflict"
+    guard=tr.get("guard_reason")
+    if guard in ("opposing_closed_frames","countertrend_not_confirmed"):
+        if tr.get("structural_direction")!=-d or tr.get("timing_direction")!=0:return None,"guard"
+    elif guard not in (None,"center_unconfirmed") or tr.get("structural_direction")==-d:return None,"guard"
+    one=f["1m"]
+    h=r.get("history") or {}
+    if not all(isinstance(h.get(k),list) for k in ("resistance","support")) or not isinstance(h.get("pivots"),dict):return None,"history"
+    rows=one.get("volume_window") or []
+    if len(rows)!=6 or any(len(x)!=3 or not all(valid(v) for v in x) for x in rows):return None,"window"
+    close,vol,vwap=zip(*rows)
+    q=r["quote"]
+    atr=one.get("atr14")
+    if not all(valid(x) for x in (atr,q,one.get("vwap20"),one.get("volume_multiple"))) or close[-1]!=one.get("close") or abs(vol[-1]-one["volume_multiple"])>1e-6:return None,"window"
+    c=[d*x for x in close]
+    if (d*(vwap[-1]-vwap[0])<=0 or min(d*q,c[-1])<d*one["vwap20"]-.65*atr
+        or d*q-d*one["vwap20"]>2*atr or abs(q-close[-1])>atr*.5):return None,"extended"
+    if vol[-1]<.2 or sum(vol[-3:])<1.2:return None,"volume"
+    if (c[-1]<=c[-2] or min(c[-3:])<=min(c[:3]) or not any(c[i]<c[i-1] for i in range(1,5))
+        or d*scores["3m"]<0 or d*scores["1m"]<0):return None,"pullback"
+    wt=one.get("wt") or {}
+    if (wt.get("cross")==-d and wt.get("extreme")) or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m")):return None,"divergence"
+    if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):return None,"opposite"
+    level=d*max(max(c),d*one["vwap20"])
+    # Only discount one explicitly weak zone without swing or pivot confluence.
+    if min(d*scores["5m"],d*scores["15m"])>=3 and h.get("direction")==d and (h.get("pressure_of_7") or 0)>=5:
+        key="resistance" if d==1 else "support"
+        swing="swing_high" if d==1 else "swing_low"
+        protected=[f.get(k,{}).get(swing) for k in ("5m","15m","1h","4h")]
+        protected+=h["pivots"].get("above" if d==1 else "below",[])
+        zone=min((z for z in h[key] if d*(z[0 if d==1 else 1]-q)>0),key=lambda z:d*z[0],default=None)
+        if (zone and len(zone)>=4 and zone[3]=="thin" and zone[2]<2 and
+                not any(valid(x) and zone[0]<=x<=zone[1] for x in protected)
+                and d*(zone[0 if d==1 else 1]-level)>max(10,.3*atr)):
+            r=dict(r,history={**h,key:[z for z in h[key] if z!=zone]})
+    if d*(level-q)<0:return None,"crossed"
+    return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
+
+def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None):
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
-    if transition:
+    if stairs:
+        d,level=stairs
+        why=dict(transition=True,quiet="stairs",thin=[])
+    elif transition:
         prepared,reason=lbank_transition.prepare(r,direction)
         if not prepared:return None,reason
         r,d,why=prepared
@@ -295,7 +354,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
     atr=one.get("atr14")
     q=r["quote"]
     key="swing_high" if d==1 else "swing_low"
-    level=f["1m" if ranked or transition else "5m"].get(key)
+    if not stairs:level=f["1m" if ranked or transition else "5m"].get(key)
     if fade and valid(level):level=max(level,fade)
     if not transition and valid(level) and valid(atr) and valid(q) and 0<=d*(level-q)<=atr:
         # If the proposed price is inside a band, require its far edge plus
@@ -324,7 +383,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False):
         if level is None:return None,"distant_zone"
     if not all(valid(v) for v in (atr,q,level,one.get("close"),one.get("volume_multiple"))):
         return None,"data"
-    if not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return None,"vwap"
+    if not valid(one.get("vwap20")) or (not stairs and d*(q-one["vwap20"])<=0):return None,"vwap"
     if not 0<=d*(level-q)<=atr or d*(one["close"]-level)>0:
         return None,"not_near"
     limits=(("1m",0),("3m",0),("5m",1),("15m",1),("1h",0)) if ranked or transition else (("1m",1),("3m",2),("5m",2),("15m",1),("1h",0))
@@ -595,6 +654,11 @@ def _evaluate(o,r,bars,review):
         review["checks"]["transition"]=candidate["priority"] if candidate else detail
         if candidate:
             s,stage,msg=candidate,"pass",detail
+    if stage!="pass" and (not s or stage=="wait" or room_rejection):
+        candidate,detail=stairs_setup(r,state,direction)
+        if candidate and s and candidate["d"]!=s["d"]:candidate,detail=None,"existing_opposite"
+        review["checks"]["stairs"]="pass" if candidate else detail
+        if candidate:s,stage,msg=candidate,"pass",detail
     if stage=="pass":
         prev=state.get("break_notice") or {}
         if prev and 0<=now-prev["at"]<60:
