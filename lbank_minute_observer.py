@@ -4,6 +4,7 @@ import logging
 import lbank_move_alert as move
 import lbank_fast_watch as fast
 import lbank_follow as follow
+import lbank_hist_flow as hist_flow
 import lbank_decision
 import lbank_history as history
 import math
@@ -84,7 +85,7 @@ def indicators(data):
     es = {str(n):ema(c,n) for n in (9,21,50,200)}
     rs = {str(n):wilder_rsi_series(c,n) for n in (7,9,14)}
     mac = [ema(c[:i],12)-ema(c[:i],26) for i in range(26,len(c)+1)]
-    sig=ema(mac,9)
+    histogram=hist_flow.evidence(mac,rows,ema,pivots)
     band = None
     if len(c)>=20:
         mid=statistics.mean(c[-20:]); sd=statistics.pstdev(c[-20:])
@@ -94,7 +95,7 @@ def indicators(data):
     avg=statistics.mean(r[5] for r in rows[-21:-1]) if len(rows)>=21 else 0
     hi=max(r[2] for r in rows[-12:]); lo=min(r[3] for r in rows[-12:])
     out.update(close=c[-1],ema=es,rsi={k:v[-1] if v else None for k,v in rs.items()},
-        macd=None if sig is None else {"line":mac[-1],"signal":sig,"hist":mac[-1]-sig},
+        macd=histogram,
         bb=band,vwap20=vwap,atr14=atr(rows),volume_multiple=rows[-1][5]/avg if avg>0 else None,
         divergence=divergence(rows,rs["14"]),swing_high=hi,swing_low=lo,
         fib_from_low={str(f):lo+(hi-lo)*f for f in (.236,.382,.5,.618,.786)},
@@ -203,7 +204,9 @@ def analyse(snap,quote,market,book,at,previous_trend=None):
         votes={}
         if f["ema_direction"] is not None: votes["ema"]=f["ema_direction"]
         if rs["9"] is not None: votes["rsi9"]=1 if rs["9"]>55 else -1 if rs["9"]<45 else 0
-        if mac is not None: votes["macd"]=1 if mac["hist"]>0 else -1 if mac["hist"]<0 else 0
+        if mac is not None:
+            sign=1 if mac["hist"]>0 else -1 if mac["hist"]<0 else 0
+            votes["macd"]=mac.get("sustained") or (0 if mac.get("toward") else sign)
         if f["vwap20"] is not None: votes["vwap20"]=1 if close>f["vwap20"] else -1 if close<f["vwap20"] else 0
         if f["bb"] is not None: votes["bb_mid"]=1 if close>f["bb"][1] else -1 if close<f["bb"][1] else 0
         if f["divergence"] in ("bullish","bearish"): votes["divergence"]=1 if f["divergence"]=="bullish" else -1

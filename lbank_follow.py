@@ -4,6 +4,7 @@ from math import isfinite, floor, ceil
 import logging, sys
 import lbank_decision as decision_v2
 import lbank_pressure as pressure
+import lbank_hist_flow as hist_flow
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
@@ -171,15 +172,20 @@ def early_turn(r):
     if one["volume_multiple"]<1.25:
         return None,"volume"
     leading=False
+    approach=False
+    can_lead=hist_flow.leading(f,d) and d*tf["15m"]["score"]>=0
     for k in ("5m","15m"):
         hist=(f[k].get("macd") or {}).get("hist")
         vwap=f[k].get("vwap20")
         if not isinstance(hist,(int,float)) or not isfinite(hist) or not valid(vwap) or d*(q-vwap)<=0:
             return None,"confirmation"
         if d*hist<=0:
-            if k!="15m" or not impulse:
+            if k=="15m" and impulse:
+                leading=True
+            elif can_lead and (f[k].get("macd") or {}).get("sustained")==d:
+                approach=True
+            else:
                 return None,"confirmation"
-            leading=True
     if leading:
         LOG.info("IMPULSE_CHECK side=%s quote=%s level=%s hist15=%s",d,q,level,hist)
     if not isinstance(r.get("history"),dict) or not all(k in r["history"] for k in ("support","resistance")) or not valid(p.get("stop")) or d*(q-p["stop"])<=0:
@@ -202,6 +208,7 @@ def early_turn(r):
     if leading or (impulse and not (tr.get("center_direction")==-d or d*tf["1h"]["score"]<0)):
         s["impulse"]=True
         LOG.info("IMPULSE_RISK side=%s room=%.1f stop_pct=%.3f",d,d*(s["t1"]-q),100*d*(q-s["stop"])/q)
+    if approach:s["macd_lead"]=True
     s.update(t2=None,t3=None,early=True)
     return s,"detected"
 
@@ -228,6 +235,8 @@ def assess(r,s,*,early=False):
         frame=tr.get("frames",{}).get(k,{})
         return d*(frame.get("score") or 0) if frame.get("ready") else 0
     if tr.get("center_direction")==-d and vote("15m")<=-3:return "end","15분·중심 추세 반대"
+    if all((f.get(k,{}).get("macd") or {}).get("sustained")==-d for k in ("5m","15m")):
+        return "wait","5·15분 MACD 동반 약화"
     if min(vote("1m"),vote("3m"))<1:return "wait","1·3분 방향 미일치"
     if not early and (vote("5m")<2 or vote("15m")<1):return "wait","5·15분 추세 확인 중"
     if not tr.get("frames",{}).get("1h",{}).get("ready"):return "wait","1시간 추세 자료 부족"
@@ -526,6 +535,8 @@ def _evaluate(o,r,bars,review):
         if s.get("pressure"):
             title="조건부 진입 · 지지 압축" if s["pressure"]["phase"]=="compression" else "조건부 진입 · 지지 이탈 초기"
             review["pressure_entry"]=True
+        if s.get("macd_lead"):
+            title="조건부 진입 · MACD 전환 초기"
         if s.get("trigger"):
             title="조건부 · 저항 돌파 시" if s["d"]==1 else "조건부 · 지지 이탈 시"
             review["checks"]["trigger"]=s["trigger"]

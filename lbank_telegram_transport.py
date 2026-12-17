@@ -37,7 +37,7 @@ def eligible_entry(message):
                 all(key in message for key in ("진입가:", "손절가:", "목표가1:")))
     return (any(header.startswith(f"[BTC {side} | {status}]")
                 for side in ("롱", "숏")
-                for status in (("조건부 진입 · 지지 압축","조건부 진입 · 지지 이탈 초기") if side=="숏" else ()) + ("조건부 · 저항 돌파 시","조건부 · 지지 이탈 시","조건부 진입 · 단기 돌파 · 15분 중립", "진입 조건 충족", "단기 전환 조건 충족 · 상위 추세 역방향"))
+                for status in (("조건부 진입 · 지지 압축","조건부 진입 · 지지 이탈 초기") if side=="숏" else ()) + ("조건부 진입 · MACD 전환 초기","조건부 · 저항 돌파 시","조건부 · 지지 이탈 시","조건부 진입 · 단기 돌파 · 15분 중립", "진입 조건 충족", "단기 전환 조건 충족 · 상위 추세 역방향"))
             and all(key in message for key in ("진입가 검토 ", "손절가·무효 ", "목표가 1차 ")))
 
 
