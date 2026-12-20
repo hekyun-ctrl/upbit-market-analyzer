@@ -57,6 +57,34 @@ def evidence(r):
                 center_guard=tr.get("center_guard_reason"))
 
 
+
+class BreakWatch:
+    """Minute quote study only. Never skip nearby obstacles in live plans."""
+    def __init__(self):
+        self.points = []
+        self.last = 0
+
+    def step(self, t, price, scores):
+        if not t or not price or not math.isfinite(price):
+            return 0
+        if self.points and t <= self.points[-1][0]:
+            return 0
+        if self.points and t != self.points[-1][0] + 60:
+            self.points.clear()
+        self.points = (self.points + [(t, price)])[-6:]
+        if len(self.points) < 6 or (self.last and t - self.last < 900):
+            return 0
+        prev = [p for _, p in self.points[:-1]]
+        d = 1 if price > max(prev) else -1 if price < min(prev) else 0
+        if (d and d * (price - prev[-3]) >= 70
+                and d * (scores.get("5m") or 0) >= 2):
+            self.last = t
+            return d
+        return 0
+
+
+_break_watch = BreakWatch()
+
 def audit(r,review,follow):
     info=evidence(r)
     ctx=review.get("ctx")
@@ -77,6 +105,13 @@ def audit(r,review,follow):
                 info.update(paper=d,paper_stop=s["stop"],paper_target=s["t1"])
         else:
             info["paper_gate"]="no_target"
+    try:
+        info["break_watch"] = _break_watch.step(info["t"], info["price"], info["scores"])
+        if info["break_watch"]:
+            LOG.info("BTC_BREAK_WATCH t=%s side=%s price=%s notify=false",
+                     info["t"], info["break_watch"], info["price"])
+    except Exception as exc:
+        LOG.warning("BREAK_WATCH_ERROR type=%s", type(exc).__name__)
     LOG.info("BTC_DECISION_V2 %s",json.dumps(info,ensure_ascii=False,separators=(",",":"),allow_nan=False))
     if ctx:
         save(review["path"],info,ctx["rows"])
@@ -132,6 +167,8 @@ def save(path,info,bars):
                       "live":(live,v["stop"],v["target"]),
                       "paper":(v["paper"],v.get("paper_stop"),v.get("paper_target")),
                       "bias":(v["bias"],None,None)}
+                if v.get("break_watch"):
+                    arms["break_watch"]=(v["break_watch"],None,None)
                 if v.get("pressure"):
                     arms["pressure_"+v["pressure"]["phase"]]=(-1,None,None)
                     if v.get("pressure_entry"):arms["prior_local"]=(0,None,None)

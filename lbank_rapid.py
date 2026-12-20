@@ -123,10 +123,9 @@ class Rapid:
                 self.boundary=Boundary()
             early=self.boundary.tick(t,c,lbank_case_review.boundary)
             if early:
-                if msg:
-                    msg+="\n"+early
-                else:
-                    self.out.put_nowait((self.seen,early))
+                # Boundary observations are not risk notices. Never append
+                # them to a validated detector message or count as delivery.
+                LOG.info("BOUNDARY_OBSERVATION joined_rapid=%s notify=false", bool(msg))
         except Exception as exc:
             LOG.error("EARLY_FAILED type=%s",type(exc).__name__)
         if msg:
