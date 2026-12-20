@@ -22,7 +22,21 @@ ENTRY_ONLY = False
 def enable_entry_only():
     global ENTRY_ONLY
     ENTRY_ONLY = True
-    LOG.info("TELEGRAM_POLICY entry_only=true rapid=false health=false results=false")
+    LOG.info("TELEGRAM_POLICY entry_only=true rapid=true health=false results=false")
+
+
+def eligible_rapid(message):
+    """Allow only the detector's labeled BTC risk notices."""
+    if not isinstance(message, str):
+        return False
+    lines = message.splitlines()
+    return (len(lines) in (3, 4)
+            and lines[-1] == "시장 위험 알림 · 진입 신호 아님"
+            and (len(lines) == 3 or lines[2] == "가격과 거래량 동반 가속")
+            and lines[0].endswith(" 한국시간")
+            and any(lines[0].startswith(f"[LBank BTCUSDT] {grade} | ")
+                    for grade in ("급변", "강한 급변", "긴급", "연속 급변", "추세 가속"))
+            and " USDT (" in lines[1] and " · 현재 " in lines[1])
 
 
 def eligible_entry(message):
@@ -128,7 +142,7 @@ class TelegramTransport:
         return None
 
     def send(self, message, buttons=None):
-        if ENTRY_ONLY and not eligible_entry(message):
+        if ENTRY_ONLY and not eligible_entry(message) and not (buttons is None and eligible_rapid(message)):
             self.last_class = "suppressed_by_policy"
             LOG.info("TELEGRAM_FILTER non_entry=true sent=false")
             return False
