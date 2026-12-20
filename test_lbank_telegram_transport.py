@@ -88,5 +88,23 @@ class TelegramTransportTests(unittest.TestCase):
             self.assertTrue(os.path.exists(marker))
 
 
+class RapidContextTest(unittest.TestCase):
+    def test_entry_only(self):
+        import lbank_telegram_transport as t
+        from unittest.mock import patch
+        from lbank_rapid import Detector
+        msg = Detector().feed(0,1,45000,45070,45000,45070,1)
+        entry = "[LBank BTCUSDT | test]\n✅ 조건부 진입 검토 가능\n진입가: 1 손절가: 2 목표가1: 3"
+        bot = t.TelegramTransport("test", "test")
+        with patch.object(t, "_recent_rapid", None), patch.object(t, "ENTRY_ONLY", True), patch.object(bot, "_post") as post:
+            t.record_rapid(t.time.monotonic(), msg)
+            self.assertFalse(bot.send(msg))
+            post.assert_not_called()
+            self.assertTrue(bot.send(entry))
+            self.assertIn("최근 급변 · 급등",post.call_args[0][1]["text"])
+            t.record_rapid(t.time.monotonic()-181, msg)
+            self.assertEqual(t.entry_text(entry),entry)
+
+
 if __name__ == "__main__":
     unittest.main()

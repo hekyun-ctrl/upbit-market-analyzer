@@ -6,6 +6,7 @@ message; delivery is only confirmed by successful sendMessage API response.
 Ambiguous network timeouts are NOT immediately replayed to avoid duplicate
 trade alerts. Existing caller-specific retries remain responsible for retries.
 """
+import time
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ ENTRY_ONLY = False
 def enable_entry_only():
     global ENTRY_ONLY
     ENTRY_ONLY = True
-    LOG.info("TELEGRAM_POLICY entry_only=true rapid=true health=false results=false")
+    LOG.info("TELEGRAM_POLICY entry_only=true rapid=false rapid_context_seconds=180 health=false results=false")
 
 
 def eligible_rapid(message):
@@ -37,6 +38,24 @@ def eligible_rapid(message):
             and any(lines[0].startswith(f"[LBank BTCUSDT] {grade} | ")
                     for grade in ("급변", "강한 급변", "긴급", "연속 급변", "추세 가속"))
             and " USDT (" in lines[1] and " · 현재 " in lines[1])
+
+
+_recent_rapid = None
+
+
+def record_rapid(at, message):
+    global _recent_rapid
+    if eligible_rapid(message):
+        header, detail = message.splitlines()[:2]
+        _recent_rapid = at, header.partition(" | ")[2] + " · " + detail.partition(" · 현재 ")[0]
+
+
+def entry_text(message):
+    text = brief_entry(message)
+    recent = _recent_rapid
+    if recent and eligible_entry(message) and 0 <= time.monotonic() - recent[0] <= 180:
+        return text + "\n최근 급변 · " + recent[1]
+    return text
 
 
 def eligible_entry(message):
@@ -142,7 +161,7 @@ class TelegramTransport:
         return None
 
     def send(self, message, buttons=None):
-        if ENTRY_ONLY and not eligible_entry(message) and not (buttons is None and eligible_rapid(message)):
+        if eligible_rapid(message) or (ENTRY_ONLY and not eligible_entry(message)):
             self.last_class = "suppressed_by_policy"
             LOG.info("TELEGRAM_FILTER non_entry=true sent=false")
             return False
@@ -152,7 +171,7 @@ class TelegramTransport:
             LOG.error("TELEGRAM_TRANSPORT_FAILURE method=sendMessage class=%s",
                       self.last_class)
             return False
-        args = {"chat_id": self.chat_id, "text": brief_entry(message)}
+        args = {"chat_id": self.chat_id, "text": entry_text(message)}
         if buttons is not None:
             args["reply_markup"] = {"inline_keyboard": buttons}
         return self._post("sendMessage", args) is not None

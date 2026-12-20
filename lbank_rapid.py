@@ -121,7 +121,9 @@ class Rapid:
                 if time.monotonic()-at>30:
                     LOG.warning("RAPID_STALE_DROP")
                     continue
-                LOG.info("RAPID_DELIVERY accepted=%s",self.send(msg))
+                from lbank_telegram_transport import record_rapid
+                record_rapid(at, msg)
+                LOG.info("RAPID_CONTEXT standalone=false")
             except Exception as exc:
                 LOG.error("RAPID_WORKER_ERROR type=%s",type(exc).__name__)
                 time.sleep(1)
@@ -133,5 +135,5 @@ def start():
     from lbank_telegram_transport import TelegramTransport
     rapid=Rapid(TelegramTransport().send)
     threading.Thread(target=rapid.worker,name="rapid-delivery",daemon=True).start()
-    LOG.info("RAPID_STARTED 1m_range=70 3bar_net=100 watchdog=45")
+    LOG.info("RAPID_STARTED 1m_range=70 3bar_net=100 watchdog=45 standalone=false")
     return rapid
