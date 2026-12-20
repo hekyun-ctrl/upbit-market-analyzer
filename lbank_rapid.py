@@ -7,7 +7,7 @@ import time
 from collections import deque
 
 LOG = logging.getLogger("lbank_rapid")
-LEVELS = ((60, 100), (60, 150), (60, 200), (180, 250), (300, 350))
+LEVELS = ((60, 70), (60, 150), (60, 200), (180, 250), (300, 350))
 
 
 class Detector:
@@ -65,7 +65,7 @@ class Detector:
                 if span==window and abs(delta)>=limit:
                     hits.append((level,abs(delta),side,ref,label))
         # A wick may have crossed the threshold between two updates.
-        if high-low>=100 and not active and not hits and self.wick!=start:
+        if high-low>=LEVELS[0][1] and not active and not hits and self.wick!=start:
             self.wick=start
             return self.emit(t,price,0,1,low,"1분 고저폭",False,high-low)
         if not hits:
@@ -165,5 +165,5 @@ def start():
     from lbank_telegram_transport import TelegramTransport
     rapid=Rapid(TelegramTransport().send)
     threading.Thread(target=rapid.worker,name="rapid-delivery",daemon=True).start()
-    LOG.info("RAPID_STARTED thresholds=100/150/200/250/350 watchdog=45")
+    LOG.info("RAPID_STARTED thresholds=70/150/200/250/350 watchdog=45")
     return rapid

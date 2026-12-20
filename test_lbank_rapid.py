@@ -9,8 +9,8 @@ class RapidTest(unittest.TestCase):
         return self.d.feed(t//60*60,t,o,max(o,p),min(o,p),p,v)
 
     def test_levels(self):
-        self.assertIsNone(self.tick(1,45099))
-        self.assertIn('급등',self.tick(2,45100))
+        self.assertIsNone(self.tick(1,45069.9))
+        self.assertIn('급등',self.tick(2,45070))
         self.assertIsNone(self.tick(3,45149))
         self.assertIn('강한 급변',self.tick(4,45150))
         self.assertIn('긴급',self.tick(5,45200))
@@ -18,18 +18,22 @@ class RapidTest(unittest.TestCase):
         self.assertIn('반전',self.tick(7,45150))
         self.assertIsNone(self.tick(8,45149))
 
+    def test_drop_threshold(self):
+        self.assertIsNone(self.tick(1,44930.1))
+        self.assertIn("급락",self.tick(2,44930))
+
     def test_cross_minute(self):
         self.tick(59,45060)
         self.assertIn('급락',self.tick(61,44960,44990))
 
     def test_long_windows(self):
         events=[self.tick(i,45000-i*1.4,45000-(i//60*60)*1.4) for i in range(0,281,10)]
-        self.assertEqual(sum(bool(m) for m in events),2)
+        self.assertEqual(sum(bool(m) for m in events),3)
         self.assertIn('연속 급변',events[18])
         self.assertIn('추세 가속',events[25])
 
     def test_wick(self):
-        self.assertIn('고저폭',self.d.feed(0,2,45000,45060,44940,45000,1))
+        self.assertIn('고저폭',self.d.feed(0,2,45000,45035,44965,45000,1))
         self.assertIsNone(self.d.feed(0,3,45000,45060,44940,45000,1))
 
     def test_health(self):
