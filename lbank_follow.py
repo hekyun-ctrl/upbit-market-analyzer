@@ -13,6 +13,7 @@ LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
 LOG.info("BTC_STAIRS_V1 conditional_only=true")
 LOG.info("BTC_STACKED_BREAK_V1 conditional_only=true")
+LOG.info("BTC_SEQUENCE_POLICY_V2 conditional_only=true retry_short_room=true closed_turn=true")
 MIN_TARGET_DISTANCE = 200
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
@@ -348,7 +349,34 @@ def sequence_side(state,r):
     return d if abs(delta)>=70 and all(d*(b[1]-a[1])>0 for a,b in zip(rows,rows[1:])) else 0
 
 
-def sequence_setup(r,state,direction,d):
+def closed_turn(r,d):
+    """Early timing evidence for a future trigger, never a new trend vote."""
+    frames=r["frames"]
+    trend=r["trend"]
+    if trend.get("phase")=="invalidated":
+        return False
+    four=trend["frames"].get("4h") or {}
+    if (not four.get("ready") or (frames.get("4h") or {}).get("status")!="fresh"
+            or not isinstance(four.get("score"),(int,float))
+            or not isfinite(four["score"]) or d*four["score"]<0):
+        return False
+    # Faster histograms must already have turned. The 5m histogram may
+    # still be approaching zero for two consecutive completed candles.
+    for k in ("1m","3m","5m","15m","1h"):
+        mac=(frames.get(k) or {}).get("macd") or {}
+        if (not all(isinstance(mac.get(key),(int,float)) and isfinite(mac[key])
+                    for key in ("hist","delta")) or mac.get("div")==-d
+                or mac.get("sustained")==-d or d*mac["delta"]<=0):
+            return False
+        if k in ("1m","3m","15m") and d*mac["hist"]<=0:
+            return False
+        if k=="5m" and d*mac["hist"]<=0 and mac.get("sustained")!=d:
+            return False
+    wt=frames["1m"].get("wt") or {}
+    return not (wt.get("cross")==-d and wt.get("extreme"))
+
+
+def sequence_setup(r,state,direction,d,*,checks=None):
     # B is evidence only. Require an unbroken future level and full risk assessment.
     tr=r.get("trend") or {}
     if (not r.get("ready") or not tr.get("ready") or r.get("signal_conflict")
@@ -363,14 +391,20 @@ def sequence_setup(r,state,direction,d):
     def score(k):
         x=(frames.get(k) or {}).get("score")
         return d*x if isinstance(x,(int,float)) and isfinite(x) else -99
-    if score("1m")<3 or score("1h")<0 or score("15m")<=-3:return None,"alignment"
+    if score("1m")<3:return None,"alignment"
+    lagging=score("1h")<0 or score("15m")<=-3
+    if lagging and not closed_turn(r,d):return None,"alignment"
+    if checks is not None:checks["sequence_route"]="closed_turn" if lagging else "aligned"
     one=r["frames"]["1m"]
     if not valid(one.get("volume_multiple")) or one["volume_multiple"]<1.25:return None,"volume"
     if not valid(one.get("close")) or not valid(one.get("vwap20")) or d*(one["close"]-one["vwap20"])<=0:
         return None,"close_vwap"
     if any((r["frames"].get(k,{}).get("macd") or {}).get("div")==-d for k in ("3m","5m")):
         return None,"divergence"
-    return breakout_setup(r,state,direction,transition=True,sequence=d)
+    # Keep the same obstacles, central trend veto, freshness, cost and RR gates.
+    plan,reason=breakout_setup(r,state,direction,transition=True,sequence=d)
+    if plan and lagging:plan["priority"]["closed_turn"]=True
+    return plan,reason
 
 
 def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None,sequence=None):
@@ -705,11 +739,19 @@ def _evaluate(o,r,bars,review):
         if candidate and s and candidate["d"]!=s["d"]:candidate,detail=None,"existing_opposite"
         review["checks"]["stairs"]="pass" if candidate else detail
         if candidate:s,stage,msg=candidate,"pass",detail
-    if seq and stage!="pass" and (not s or (s["d"]==seq and stage=="wait")):
+    # A market plan ending solely for lack of room can hide a same-side
+    # breakout beyond a nearby obstacle. Re-price from scratch, never revive
+    # an expired, invalidated or opposite plan.
+    retry_room=stage=="end" and msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"
+    if seq and stage!="pass" and (not s or (s["d"]==seq and (stage=="wait" or retry_room))):
         try:
-            candidate,detail=sequence_setup(r,state,direction,seq)
+            if retry_room:
+                review["checks"]["sequence_retry_room"]=round(seq*(s["t1"]-r["quote"]),1)
+            candidate,detail=sequence_setup(r,state,direction,seq,checks=review["checks"])
             review["checks"]["sequence"]="pass" if candidate else detail
-            LOG.info("BTC_SEQUENCE_V1 side=%s result=%s",seq,review["checks"]["sequence"])
+            LOG.info("BTC_SEQUENCE_V2 minute=%s side=%s retry_room=%s route=%s result=%s",
+                     one["last_close_epoch"],seq,retry_room,review["checks"].get("sequence_route","screen"),
+                     review["checks"]["sequence"])
             if candidate:s,stage,msg=candidate,"pass",detail
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError):
             LOG.exception("BTC_SEQUENCE_INVALID")
@@ -747,6 +789,8 @@ def _evaluate(o,r,bars,review):
             title="조건부 진입 · MACD 전환 초기"
         if s.get("trigger"):
             title="조건부 · 저항 돌파 시" if s["d"]==1 else "조건부 · 지지 이탈 시"
+            if (s.get("priority") or {}).get("closed_turn"):
+                title+=" · 상위 추세 미확인"
             review["checks"]["trigger"]=s["trigger"]
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
