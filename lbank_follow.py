@@ -331,13 +331,58 @@ def stairs_setup(r,state,direction):
     if d*(level-q)<0:return None,"crossed"
     return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
 
-def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None):
+def sequence_side(state,r):
+    """Four consecutive decision quotes. Only accepted alerts start cooldown."""
+    t=r["frames"]["1m"].get("last_close_epoch")
+    q=r.get("quote")
+    if not valid(t) or not valid(q):
+        state.pop("seq_quotes",None)
+        return 0
+    rows=state.get("seq_quotes",[])
+    if rows and t<=rows[-1][0]:return 0
+    if rows and t-rows[-1][0]!=60:rows=[]
+    rows=state["seq_quotes"]=(rows+[[t,q]])[-4:]
+    if len(rows)!=4 or t-state.get("seq_sent",-900)<900:return 0
+    delta=q-rows[0][1]
+    d=1 if delta>0 else -1
+    return d if abs(delta)>=70 and all(d*(b[1]-a[1])>0 for a,b in zip(rows,rows[1:])) else 0
+
+
+def sequence_setup(r,state,direction,d):
+    # B is evidence only. Require an unbroken future level and full risk assessment.
+    tr=r.get("trend") or {}
+    if (not r.get("ready") or not tr.get("ready") or r.get("signal_conflict")
+            or direction not in (None,d) or tr.get("opposite_evidence")
+            or tr.get("macro_direction")==-d):
+        return None,"conflict"
+    if any(tr.get(k) not in (None,"center_unconfirmed","center_countertrend","countertrend_not_confirmed")
+           for k in ("guard_reason","center_guard_reason")):return None,"guard"
+    h=r.get("history") or {}
+    if not all(k in h for k in ("support","resistance","pivots")):return None,"history"
+    frames=tr.get("frames") or {}
+    def score(k):
+        x=(frames.get(k) or {}).get("score")
+        return d*x if isinstance(x,(int,float)) and isfinite(x) else -99
+    if score("1m")<3 or score("1h")<0 or score("15m")<=-3:return None,"alignment"
+    one=r["frames"]["1m"]
+    if not valid(one.get("volume_multiple")) or one["volume_multiple"]<1.25:return None,"volume"
+    if not valid(one.get("close")) or not valid(one.get("vwap20")) or d*(one["close"]-one["vwap20"])<=0:
+        return None,"close_vwap"
+    if any((r["frames"].get(k,{}).get("macd") or {}).get("div")==-d for k in ("3m","5m")):
+        return None,"divergence"
+    return breakout_setup(r,state,direction,transition=True,sequence=d)
+
+
+def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None,sequence=None):
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
     if stairs:
         d,level=stairs
         why=dict(transition=True,quiet="stairs",thin=[])
+    elif sequence:
+        d=sequence
+        why=dict(transition=True,sequence=True,thin=[],burst=False,quiet=None)
     elif transition:
         prepared,reason=lbank_transition.prepare(r,direction)
         if not prepared:return None,reason
@@ -543,6 +588,7 @@ def _evaluate(o,r,bars,review):
     one=r["frames"]["1m"]
     direction=state.get("direction") if o.last_momentum_notice==now else None
     conflict=r.get("signal_conflict",False)
+    seq=sequence_side(state,r)
     if alerts.observe(state,one,bars):o.save_trend_state()
     s=state.get(KEY)
     for key in list(state):
@@ -659,6 +705,14 @@ def _evaluate(o,r,bars,review):
         if candidate and s and candidate["d"]!=s["d"]:candidate,detail=None,"existing_opposite"
         review["checks"]["stairs"]="pass" if candidate else detail
         if candidate:s,stage,msg=candidate,"pass",detail
+    if seq and stage!="pass" and (not s or (s["d"]==seq and stage=="wait")):
+        try:
+            candidate,detail=sequence_setup(r,state,direction,seq)
+            review["checks"]["sequence"]="pass" if candidate else detail
+            LOG.info("BTC_SEQUENCE_V1 side=%s result=%s",seq,review["checks"]["sequence"])
+            if candidate:s,stage,msg=candidate,"pass",detail
+        except (KeyError,TypeError,ValueError,ArithmeticError,IndexError):
+            LOG.exception("BTC_SEQUENCE_INVALID")
     if stage=="pass":
         prev=state.get("break_notice") or {}
         if prev and 0<=now-prev["at"]<60:
@@ -721,6 +775,7 @@ def _evaluate(o,r,bars,review):
             if s.get("pressure"):state["pressure_sent"]=now
             state["follow_sent_minute"]=now//60
             if s.get("trigger"):
+                if (s.get("priority") or {}).get("sequence"):state["seq_sent"]=one["last_close_epoch"]
                 state["break_notice"]=alerts.notice(state.get("break_notice"),now,s)
                 review["decision"]="conditional_sent"
                 o.save_trend_state()
