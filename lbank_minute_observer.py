@@ -912,7 +912,14 @@ class Observer:
                     self.higher_cache[k]=current.copy()
                 else:
                     self.higher_cache.pop(k,None)
-            if extended:
+            # A poll before the first sealed 5m bar must not use up this
+            # bucket's archive repair. Never substitute the previous close.
+            if extended and all(
+                snap["intervals"][tf].get("status")=="fresh"
+                and snap["intervals"][tf].get("last_close_epoch")==int(now)//PERIODS[tf]*PERIODS[tf]
+                and snap["intervals"][tf].get("consecutive_latest_bars",0)>=35
+                for tf in ("5m","15m","1h","4h")
+            ):
                 self.higher_cache_stamp=bucket
         except sqlite3.Error as exc:
             recovered = 0
