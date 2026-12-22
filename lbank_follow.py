@@ -318,17 +318,6 @@ def stairs_setup(r,state,direction):
     if (wt.get("cross")==-d and wt.get("extreme")) or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m")):return None,"divergence"
     if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):return None,"opposite"
     level=d*max(max(c),d*one["vwap20"])
-    # Only discount one explicitly weak zone without swing or pivot confluence.
-    if min(d*scores["5m"],d*scores["15m"])>=3 and h.get("direction")==d and (h.get("pressure_of_7") or 0)>=5:
-        key="resistance" if d==1 else "support"
-        swing="swing_high" if d==1 else "swing_low"
-        protected=[f.get(k,{}).get(swing) for k in ("5m","15m","1h","4h")]
-        protected+=h["pivots"].get("above" if d==1 else "below",[])
-        zone=min((z for z in h[key] if d*(z[0 if d==1 else 1]-q)>0),key=lambda z:d*z[0],default=None)
-        if (zone and len(zone)>=4 and zone[3]=="thin" and zone[2]<2 and
-                not any(valid(x) and zone[0]<=x<=zone[1] for x in protected)
-                and d*(zone[0 if d==1 else 1]-level)>max(10,.3*atr)):
-            r=dict(r,history={**h,key:[z for z in h[key] if z!=zone]})
     if d*(level-q)<0:return None,"crossed"
     return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
 
@@ -411,6 +400,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
+    original=r
     if stairs:
         d,level=stairs
         why=dict(transition=True,quiet="stairs",thin=[])
@@ -426,6 +416,8 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
             or tr.get("preferred_direction")==-d or tr.get("macro_direction")==-d
             or tr.get("guard_reason") or tr.get("center_guard_reason")):
         return None,"trend"
+    # Ranking is evidence only. Only clearance_setup may discount a band.
+    r=original
     veto,fade=alerts.opposing(r,d)
     if veto:return None,"opposite"
     f=r["frames"]
@@ -492,7 +484,9 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     for zone in h["resistance" if d==1 else "support"]:
         if zone[0]<=trigger<=zone[1]:return None,"inside_zone"
     # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
-    if transition:r=lbank_transition.after_trigger(r,d,trigger,why)
+    if ranked or transition:
+        why=dict(why,thin=[])
+    r=original
     plan=start(dict(r,quote=trigger),d)
     if not plan:return None,"no_target"
     if ranked or transition:plan["priority"]=why
@@ -503,6 +497,131 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
         LOG.info("BTC_ROOM_CHECK at=%s side=%s trigger=%s target=%s stop=%s distance=%.1f unseeded=%s",r["at"],d,trigger,plan["t1"],plan["stop"],d*(plan["t1"]-trigger),bool(transition and why.get("unseeded")))
     if level!=original_level:
         LOG.info("BTC_OUTER_LEVEL side=%s original=%s level=%s trigger=%s result=%s",d,original_level,level,trigger,stage)
+    return (plan,msg) if stage=="pass" else (None,msg)
+
+
+LOG.info("BTC_CLEARANCE_V1 conditional_only=true")
+
+
+def clearance_setup(r,state,direction,trace):
+    """Continuation after a FUTURE break. Never modify shared history or trend."""
+    tr=r["trend"]
+    f=r["frames"]
+    h=r.get("history") or {}
+    if not all(k in h for k in ("direction","pressure_of_7","resistance","support","pivots")):return None,"history"
+    d=tr.get("structural_direction")
+    if (tr.get("phase")=="invalidated" or d not in (-1,1) or direction not in (None,d) or r.get("signal_conflict")
+            or not r.get("ready") or not tr.get("ready") or tr.get("timing_direction")!=d
+            or tr.get("preferred_direction")==-d or tr.get("opposite_evidence",0)
+            or tr.get("center_direction") not in (0,d) or tr.get("macro_direction")==-d
+            or any(tr.get(k) not in (None,"center_unconfirmed") for k in
+                   ("guard_reason","center_guard_reason"))):
+        return None,"structure"
+    veto,fade=alerts.opposing(r,d)
+    if veto:return None,"opposite"
+    one=f["1m"]
+    q=r["quote"]
+    atr=one["atr14"]
+    book=r.get("depth") or {}
+    bid,ask=book.get("bid"),book.get("ask")
+    if (not all(valid(x) for x in (q,atr,bid,ask,one["close"],one["vwap20"],one["volume_multiple"]))
+            or not 0<ask-bid<=q*.0005 or not edge(r,d) or not edge(r,-d)
+            or abs(one["close"]-q)>atr or not 0<=r["at"]-one["last_close_epoch"]<35):
+        return None,"book_or_age"
+    key="swing_high" if d==1 else "swing_low"
+    swings=[]
+    for tf,minimum in (("1m",2),("3m",2),("5m",3),("15m",2),("1h",1),("4h",-5)):
+        frame=f[tf]
+        vote=tr["frames"][tf]
+        period={"1m":60,"3m":180,"5m":300,"15m":900,"1h":3600,"4h":14400}[tf]
+        if frame.get("last_close_epoch")!=r["at"]//period*period:return None,"stale"
+        score=vote.get("score")
+        if (frame.get("status")!="fresh" or not vote.get("ready") or
+                not isinstance(score,(int,float)) or not isfinite(score) or d*score<minimum
+                or not valid(frame.get(key))):return None,"alignment"
+        if tf!="1m":swings.append(frame[key])
+        if tf in ("1m","3m","5m","15m"):
+            m=frame["macd"]
+            if m.get("div")==-d or m.get("sustained")==-d or not valid(d*m["hist"]):
+                return None,"momentum"
+    if (h["direction"]!=d or not 5<=h["pressure_of_7"]<=7 or
+            min(d*(x-one["vwap20"]) for x in (q,one["close"]))<=0 or
+            not valid(d*one["obv_change20"])):return None,"pressure"
+    wt=one.get("wt") or {}
+    if wt.get("cross")==-d and wt.get("extreme"):return None,"opposite_extreme"
+    window=one["volume_window"]
+    if (len(window)!=6 or not all(len(row)==3 and all(valid(v) for v in row) for row in window)
+            or window[-1][0]!=one["close"] or abs(window[-1][1]-one["volume_multiple"])>1e-6):
+        return None,"window"
+    moves=[d*(b[0]-a[0]) for a,b in zip(window,window[1:])]
+    burst=(one["volume_multiple"]>=1.5 and sum(moves[-3:])>=atr and
+           moves[-1]>0 and valid(d*one["macd"]["delta"]))
+    steady=(sum(x>0 for x in moves)>=4 and sum(moves)>=atr and moves[-1]>0
+            and all(d*(c-v)>0 for c,_,v in window[-3:])
+            and sum(v for _,v,_ in window[-3:])>=3 and one["volume_multiple"]>=.75
+            and h["pressure_of_7"]>=6 and valid(d*f["5m"]["macd"]["delta"]))
+    if not (burst or steady):return None,"pace"
+    if steady and not burst and d*(window[-1][2]-window[0][2])<=0:return None,"flat_vwap"
+    trace.update(mode="burst" if burst else "steady",pressure=h["pressure_of_7"])
+    side="resistance" if d==1 else "support"
+    pk="above" if d==1 else "below"
+    pivots=h["pivots"][pk]
+    zones=h[side]
+    if (not zones or not isinstance(pivots,list) or not all(valid(p) for p in pivots)
+            or not h.get("profiles")):return None,"history"
+    # Treat adjacent bands as one barrier. Even a high momentum reading
+    # cannot place a trigger within a band or before a nearby swing.
+    level=max([one[key],one["close"]]+([fade] if fade else []),key=lambda p:d*p)
+    pad=max(5,.15*atr,ask-bid)
+    near,far=(0,1) if d==1 else (1,0)
+    protected=pivots+swings
+    obstacles=[(p,p) for p in protected]
+    for z in zones:
+        if len(z)<4 or not valid(z[0]) or not valid(z[1]) or z[0]>=z[1]:return None,"zone"
+        obstacles.append((z[near],z[far]))
+    # Require clearance of nearby obstacles before considering a target.
+    # Merge overlaps and allow a fresh test of the next close-by barrier.
+    for a,b in sorted(obstacles,key=lambda x:d*x[0]):
+        touching=d*(a-level)<=pad+.1
+        reachable=0<d*(b-q)<.95*atr
+        if (touching or reachable) and d*(b-level)>0:level=b
+    trace["boundary"]=level
+    if d*(level-q)>=atr:return None,"distant"
+    if d*(level-q)<0:return None,"already_crossed"
+    if alerts.cooldown(state.get("break_notice"),r["at"],d,level,atr):return None,"cooldown"
+    raw=level+d*pad
+    trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
+    if d*(trigger-edge(r,d))<=0 or any(z[0]<=trigger<=z[1] for z in zones):
+        return None,"crossed"
+    # Discount at most one isolated, single-source low-strength band.
+    # Preserve every pivot, multi-frame swing, POC and overlapping cluster.
+    future=sorted([z for z in zones if d*(z[near]-trigger)>0],key=lambda z:d*z[near])
+    kept=list(zones)
+    if future and burst and h["pressure_of_7"]>=6:
+        z=future[0]
+        margin=max(5,atr*.2)
+        isolated=all(v==z or v[1]<z[0]-margin or v[0]>z[1]+margin for v in zones)
+        backed=any(z[0]-margin<=p<=z[1]+margin for p in protected)
+        poc=any(p["POC"][0]<=z[1] and p["POC"][1]>=z[0] for p in h["profiles"].values())
+        # History returns only the nearest three pivots.
+        covered=len(pivots)<3 or d*(pivots[-1]-z[far])>margin
+        if z[3]=="thin" and z[2]==1 and isolated and covered and not backed and not poc:
+            kept.remove(z)
+            trace["thin"]=z[:2]
+    view=dict(r,history={**h,side:kept,"pivots":{**h["pivots"],pk:protected}})
+    plan=start(dict(view,quote=trigger),d)
+    if not plan:return None,"no_target"
+    if trace.get("thin") and not any(d*(p-trigger)>0 for p in pivots+[z[near] for z in kept]):
+        return None,"unconfirmed_target"
+    plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1),
+                priority=dict(transition=True,quiet=None if burst else "stairs",
+                              closed_turn=tr["center_direction"]==0,clearance=True))
+    trace.update(trigger=trigger,target=plan["t1"],stop=plan["stop"],
+                 room=round(d*(plan["t1"]-trigger),1))
+    if d*(q-plan["stop"])<=0:return None,"pre_invalid"
+    stage,msg=assess(view,plan,early=True)
+    if stage=="pass" and trace.get("thin"):
+        msg+="\n중간 약한 매물대 %s~%s 통과 가정" % tuple(trace["thin"])
     return (plan,msg) if stage=="pass" else (None,msg)
 
 
@@ -755,6 +874,17 @@ def _evaluate(o,r,bars,review):
             if candidate:s,stage,msg=candidate,"pass",detail
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError):
             LOG.exception("BTC_SEQUENCE_INVALID")
+    if stage!="pass" and (not s or ((room_rejection or msg=="상위 추세 확인 중")
+            and s["d"]==(r.get("trend") or {}).get("structural_direction"))):
+        trace={}
+        review["checks"]["clearance"]=trace
+        try:
+            candidate,detail=clearance_setup(r,state,direction,trace)
+            trace["result"]="pass" if candidate else detail
+            if candidate:s,stage,msg=candidate,"pass",detail
+        except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
+            trace["result"]="incomplete"
+            LOG.warning("BTC_CLEARANCE_INCOMPLETE at=%s",now,exc_info=True)
     if stage=="pass":
         prev=state.get("break_notice") or {}
         if prev and 0<=now-prev["at"]<60:
