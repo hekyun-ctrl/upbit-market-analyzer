@@ -318,6 +318,17 @@ def stairs_setup(r,state,direction):
     if (wt.get("cross")==-d and wt.get("extreme")) or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m")):return None,"divergence"
     if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):return None,"opposite"
     level=d*max(max(c),d*one["vwap20"])
+    # Only discount one explicitly weak zone without swing or pivot confluence.
+    if min(d*scores["5m"],d*scores["15m"])>=3 and h.get("direction")==d and (h.get("pressure_of_7") or 0)>=5:
+        key="resistance" if d==1 else "support"
+        swing="swing_high" if d==1 else "swing_low"
+        protected=[f.get(k,{}).get(swing) for k in ("5m","15m","1h","4h")]
+        protected+=h["pivots"].get("above" if d==1 else "below",[])
+        zone=min((z for z in h[key] if d*(z[0 if d==1 else 1]-q)>0),key=lambda z:d*z[0],default=None)
+        if (zone and len(zone)>=4 and zone[3]=="thin" and zone[2]<2 and
+                not any(valid(x) and zone[0]<=x<=zone[1] for x in protected)
+                and d*(zone[0 if d==1 else 1]-level)>max(10,.3*atr)):
+            r=dict(r,history={**h,key:[z for z in h[key] if z!=zone]})
     if d*(level-q)<0:return None,"crossed"
     return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
 
@@ -400,7 +411,6 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
-    original=r
     if stairs:
         d,level=stairs
         why=dict(transition=True,quiet="stairs",thin=[])
@@ -416,8 +426,6 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
             or tr.get("preferred_direction")==-d or tr.get("macro_direction")==-d
             or tr.get("guard_reason") or tr.get("center_guard_reason")):
         return None,"trend"
-    # Ranking is evidence only. Only clearance_setup may discount a band.
-    r=original
     veto,fade=alerts.opposing(r,d)
     if veto:return None,"opposite"
     f=r["frames"]
@@ -484,9 +492,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     for zone in h["resistance" if d==1 else "support"]:
         if zone[0]<=trigger<=zone[1]:return None,"inside_zone"
     # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
-    if ranked or transition:
-        why=dict(why,thin=[])
-    r=original
+    if transition:r=lbank_transition.after_trigger(r,d,trigger,why)
     plan=start(dict(r,quote=trigger),d)
     if not plan:return None,"no_target"
     if ranked or transition:plan["priority"]=why

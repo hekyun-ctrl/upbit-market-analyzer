@@ -71,9 +71,16 @@ class Clearance(unittest.TestCase):
             msgs=[]
             o=SimpleNamespace(last_move={},last_momentum_notice=0,save_trend_state=lambda:None,
                               sender=lambda m:msgs.append(m) or True)
+            # The nearest obstacle is beyond the legacy trigger padding.
+            r=fixture(d)
+            r["history"]["resistance" if d==1 else "support"].pop(2)
+            r["frames"]["1m"].update(swing_high=45001,swing_low=44999)
+            zones=r["history"]["resistance" if d==1 else "support"]
+            for i,(a,b) in enumerate(((25,30),(30,40))):
+                zones[i]=sorted([45000+d*a,45000+d*b])+[2,"contested"]
             for _ in range(2):
                 review=dict(ctx=None,checks={},decision="no_setup",side=0)
-                f._evaluate(o,fixture(d),[],review)
+                f._evaluate(o,r,[],review)
                 if not _:self.assertEqual(review["checks"]["clearance"]["result"],"pass")
             self.assertEqual(len(msgs),1)
             self.assertTrue(transport.eligible_entry(msgs[0]))
