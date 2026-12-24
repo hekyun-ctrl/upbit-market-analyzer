@@ -10,6 +10,7 @@ class Early(unittest.TestCase):
         self.r=dict(at=1800000005,quote=47000,frames={'1m':self.one,'15m':self.big})
         self.prev=(1799999940,46900)
     def test_distance(self):
+        self.big["swing_high"]=47130
         self.assertEqual(f.detect(self.r,self.prev)[0],1)
         self.r['quote']+=1
         self.assertIsNone(f.detect(self.r,self.prev))

@@ -24,9 +24,9 @@ class TargetCap(unittest.TestCase):
             s=f.start(r,d)
             self.assertEqual(d*(s["t1"]-45000),500)
             self.assertIsNone(s["t2"])
-            r["frames"]["5m"][k]=45000+d*180
+            r["frames"]["5m"][k]=45000+d*120
             self.assertEqual(f.assess(r,s)[0],"end")
-            self.assertLess(d*(s["t1"]-45000),180)
+            self.assertLess(d*(s["t1"]-45000),120)
     def test_second_real_only(self):
         r=report(1)
         r["frames"]["15m"]["swing_high"]=45600
@@ -37,7 +37,7 @@ class TargetCap(unittest.TestCase):
     def test_pending_reprice(self):
         r=report(-1)
         s=dict(d=-1,at=r["at"],stop=45100,t1=43000,t2=41000)
-        r["history"]["support"]=[[44800,44850,1,"thin"]]
+        r["history"]["support"]=[[44800,44880,1,"thin"]]
         self.assertEqual(f.assess(r,s)[0],"end")
-        self.assertGreater(s["t1"],44850)
+        self.assertGreater(s["t1"],44880)
         self.assertEqual(s["t2"],44506.8)

@@ -27,7 +27,7 @@ class FollowTest(unittest.TestCase):
     def test_no_chase(self):
         self.r["ready"]=False
         f.update(self.o,self.r)
-        self.r["quote"]=47200
+        self.r["quote"]=47270
         self.tick();self.tick()
         self.o.sender.assert_not_called()
         self.assertNotIn(f.KEY,self.o.last_move)
@@ -129,7 +129,7 @@ class FollowTest(unittest.TestCase):
             self.assertIn("손익비",f.assess(self.r,s)[1])
             self.frames['1m'].update(atr14=10,vwap20=47000-2*d)
             s=f.start(self.r,d)
-            for distance,stage in [(199.9,'end'),(200,'wait'),(201.5,'wait'),(201.6,'pass'),(249.9,'pass'),(250,'pass'),(270,'pass')]:
+            for distance,stage in [(129.9,'end'),(130,'wait'),(131.5,'wait'),(131.6,'wait'),(199.9,'pass'),(200,'pass'),(201.5,'pass'),(201.6,'pass'),(249.9,'pass'),(250,'pass'),(270,'pass')]:
                 s['t1']=round(47000+d*distance,1)
                 self.assertEqual(f.assess(self.r,s)[0],stage,(d,distance))
 
