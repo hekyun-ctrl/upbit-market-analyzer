@@ -14,7 +14,7 @@ KEY="follow300_v1"
 LOG.info("BTC_STAIRS_V1 conditional_only=true")
 LOG.info("BTC_STACKED_BREAK_V1 conditional_only=true")
 LOG.info("BTC_SEQUENCE_POLICY_V2 conditional_only=true retry_short_room=true closed_turn=true")
-MIN_TARGET_DISTANCE = 200
+MIN_TARGET_DISTANCE = 130
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
