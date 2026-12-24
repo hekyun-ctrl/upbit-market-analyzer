@@ -332,6 +332,32 @@ def stairs_setup(r,state,direction):
     if d*(level-q)<0:return None,"crossed"
     return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
 
+LOG.info("BTC_EXTENSION_V1 conditional_vwap_atr=3.0")
+
+
+def extension_guard(one,plan):
+    """Measure the proposed break, not the earlier decision quote."""
+    trigger=plan.get("trigger")
+    if trigger is None:return None
+    atr,ref=one.get("atr14"),one.get("vwap20")
+    if not all(valid(v) for v in (trigger,atr,ref)):return "extension_data"
+    if plan["d"]*(trigger-ref)>=3*atr:return "extended_break"
+    return None
+
+
+def sustained_volume(one,d):
+    rows=one.get("volume_window") or []
+    if len(rows)<3:return False
+    recent=rows[-3:]
+    if any(not isinstance(row,(list,tuple)) or len(row)!=3 or
+           not all(valid(x) for x in row) for row in recent):return False
+    closes,vol,refs=zip(*recent)
+    return (closes[-1]==one.get("close") and vol[-1]>=.75 and
+            sum(min(v,2) for v in vol)>=3.75 and
+            all(d*(b-a)>0 for a,b in zip(closes,closes[1:])) and
+            all(d*(c-v)>0 for c,v in zip(closes,refs)) and d*(refs[-1]-refs[0])>0)
+
+
 def sequence_side(state,r):
     """Four consecutive decision quotes. Only accepted alerts start cooldown."""
     t=r["frames"]["1m"].get("last_close_epoch")
@@ -396,13 +422,24 @@ def sequence_setup(r,state,direction,d,*,checks=None):
     if lagging and not closed_turn(r,d):return None,"alignment"
     if checks is not None:checks["sequence_route"]="closed_turn" if lagging else "aligned"
     one=r["frames"]["1m"]
-    if not valid(one.get("volume_multiple")) or one["volume_multiple"]<1.25:return None,"volume"
+    if not valid(one.get("volume_multiple")):return None,"volume"
+    shadow=one["volume_multiple"]<1.25
+    if shadow:
+        if lagging or score("5m")<3 or score("15m")<2 or not sustained_volume(one,d):
+            return None,"volume"
+        if checks is not None:checks["sequence_volume"]="sustained"
     if not valid(one.get("close")) or not valid(one.get("vwap20")) or d*(one["close"]-one["vwap20"])<=0:
         return None,"close_vwap"
     if any((r["frames"].get(k,{}).get("macd") or {}).get("div")==-d for k in ("3m","5m")):
         return None,"divergence"
     # Keep the same obstacles, central trend veto, freshness, cost and RR gates.
     plan,reason=breakout_setup(r,state,direction,transition=True,sequence=d)
+    if shadow:
+        # Collect evidence without emitting an unvalidated lower-volume entry.
+        if checks is not None:
+            checks["volume_shadow"]=(extension_guard(one,plan) or
+                {k:plan[k] for k in ("trigger","stop","t1")}) if plan else reason
+        return None,"volume"
     if plan and lagging:plan["priority"]["closed_turn"]=True
     return plan,reason
 
@@ -891,6 +928,14 @@ def _evaluate(o,r,bars,review):
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
             trace["result"]="incomplete"
             LOG.warning("BTC_CLEARANCE_INCOMPLETE at=%s",now,exc_info=True)
+    if stage=="pass" and s and s.get("trigger") is not None:
+        reason=extension_guard(one,s)
+        if reason:
+            review["checks"]["extension"]=reason
+            review.update(decision="wait",side=s["d"])
+            LOG.info("BTC_EXTENSION_BLOCK at=%s side=%s trigger=%s ref=%s atr=%s reason=%s",
+                     now,s["d"],s["trigger"],one.get("vwap20"),one.get("atr14"),reason)
+            return
     if stage=="pass":
         prev=state.get("break_notice") or {}
         if prev and 0<=now-prev["at"]<60:
