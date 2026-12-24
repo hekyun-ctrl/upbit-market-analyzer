@@ -218,7 +218,7 @@ def early_turn(r):
     s.update(t2=None,t3=None,early=True)
     return s,"detected"
 
-def assess(r,s,*,early=False):
+def assess(r,s,*,early=False,coil=False):
     d=s["d"];q=r["quote"];now=r["at"];f=r["frames"]
     trigger=s.get("trigger")
     if trigger is not None:
@@ -257,6 +257,9 @@ def assess(r,s,*,early=False):
     if not early and (tr.get("guard_reason") or tr.get("center_guard_reason") or tr.get("center_direction")!=d or vote("1h")<0):return "wait","상위 추세 확인 중"
     quiet=early and ranked and s["priority"].get("transition") and s["priority"].get("quiet") in ("pullback","compression","stairs")
     floor_volume=.20 if quiet else 1
+    if coil and quiet and trigger is not None:
+        # clearance_setup validated the original quote before projecting entry.
+        floor_volume=0
     if not valid(one.get("volume_multiple")) or one["volume_multiple"]<floor_volume or not valid(one.get("vwap20")) or d*(q-one["vwap20"])<=0:return "wait","거래량·VWAP 미충족"
     e=trigger if trigger is not None else edge(r,d)
     if not e:return "wait","호가 확인 중"
@@ -546,7 +549,33 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
 LOG.info("BTC_CLEARANCE_V1 conditional_only=true")
 
 
-def clearance_setup(r,state,direction,trace):
+LOG.info("BTC_COIL_V1 pressure_min=5 conditional_only=true")
+
+
+def coil_evidence(r,d):
+    """A tight pause followed by a new closing extreme, before a future break."""
+    f=r["frames"]
+    one=f["1m"]
+    tr=r["trend"]
+    atr=one["atr14"]
+    rows=one["volume_window"]
+    if tr.get("center_direction")!=d or any(d*tr["frames"][k]["score"]<1 for k in ("1h","4h")):return False
+    if not all(d*tr["frames"][k]["score"]>=3 for k in ("1m","3m","5m","15m")):return False
+    if not all(valid(d*f[k]["macd"]["delta"]) for k in ("1m","5m")):return False
+    # Require participation on closed higher bars even when the last minute is quiet.
+    if not all(valid(f[k].get("volume_multiple")) for k in ("5m","15m")):return False
+    if min(f[k]["volume_multiple"] for k in ("5m","15m"))<.5 or max(
+            f[k]["volume_multiple"] for k in ("5m","15m"))<1.5:return False
+    if abs(rows[-1][2]-one["vwap20"])>.1:return False
+    closes=[d*c for c,_,_ in rows]
+    return (max(closes)-min(closes)<=2*atr and
+            closes[-1]>max(closes[:-1]) and closes[-1]-closes[-2]>=.25*atr and
+            d*(rows[-1][2]-rows[0][2])>0 and all(d*(c-v)>0 for c,_,v in rows[-3:]) and
+            sum(min(v,2) for _,v,_ in rows)>=3 and
+            d*(r["quote"]-one["close"])>=-.25*atr)
+
+
+def clearance_setup(r,state,direction,trace,*,coil=False):
     """Continuation after a FUTURE break. Never modify shared history or trend."""
     tr=r["trend"]
     f=r["frames"]
@@ -585,7 +614,10 @@ def clearance_setup(r,state,direction,trace):
         if tf!="1m":swings.append(frame[key])
         if tf in ("1m","3m","5m","15m"):
             m=frame["macd"]
-            if m.get("div")==-d or m.get("sustained")==-d or not valid(d*m["hist"]):
+            if m.get("div")==-d and not (coil and tf=="15m" and
+                    valid(d*m["delta"]) and h["pressure_of_7"]>=6):
+                return None,"momentum"
+            if m.get("sustained")==-d or not valid(d*m["hist"]):
                 return None,"momentum"
     if (h["direction"]!=d or not 5<=h["pressure_of_7"]<=7 or
             min(d*(x-one["vwap20"]) for x in (q,one["close"]))<=0 or
@@ -603,9 +635,12 @@ def clearance_setup(r,state,direction,trace):
             and all(d*(c-v)>0 for c,_,v in window[-3:])
             and sum(v for _,v,_ in window[-3:])>=3 and one["volume_multiple"]>=.75
             and h["pressure_of_7"]>=6 and valid(d*f["5m"]["macd"]["delta"]))
-    if not (burst or steady):return None,"pace"
+    if coil:
+        if not coil_evidence(r,d):return None,"compression"
+        burst=steady=False
+    elif not (burst or steady):return None,"pace"
     if steady and not burst and d*(window[-1][2]-window[0][2])<=0:return None,"flat_vwap"
-    trace.update(mode="burst" if burst else "steady",pressure=h["pressure_of_7"])
+    trace.update(mode="coil" if coil else "burst" if burst else "steady",pressure=h["pressure_of_7"])
     side="resistance" if d==1 else "support"
     pk="above" if d==1 else "below"
     pivots=h["pivots"][pk]
@@ -662,7 +697,14 @@ def clearance_setup(r,state,direction,trace):
     trace.update(trigger=trigger,target=plan["t1"],stop=plan["stop"],
                  room=round(d*(plan["t1"]-trigger),1))
     if d*(q-plan["stop"])<=0:return None,"pre_invalid"
-    stage,msg=assess(view,plan,early=True)
+    if coil:
+        # Require an actual obstacle beyond the trigger, never a synthetic cap alone.
+        if not any(d*(p-trigger)>0 and abs(plan["t1"]-(p-d*trigger*.00015))<.11
+                   for p in protected+[z[near] for z in kept]):return None,"target_cap"
+        if extension_guard(one,plan):return None,"extended_break"
+        stage,msg=assess(view,plan,early=True,coil=True)
+    else:
+        stage,msg=assess(view,plan,early=True)
     if stage=="pass" and trace.get("thin"):
         msg+="\n중간 약한 매물대 %s~%s 통과 가정" % tuple(trace["thin"])
     return (plan,msg) if stage=="pass" else (None,msg)
@@ -924,10 +966,28 @@ def _evaluate(o,r,bars,review):
         try:
             candidate,detail=clearance_setup(r,state,direction,trace)
             trace["result"]="pass" if candidate else detail
+            if not candidate and detail in ("momentum","pace","flat_vwap"):
+                alt={}
+                review["checks"]["coil"]=alt
+                candidate,detail=clearance_setup(r,state,direction,alt,coil=True)
+                alt["result"]="pass" if candidate else detail
             if candidate:s,stage,msg=candidate,"pass",detail
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
             trace["result"]="incomplete"
             LOG.warning("BTC_CLEARANCE_INCOMPLETE at=%s",now,exc_info=True)
+    # Record pressure before breakout separately from any executable plan.
+    if stage!="pass":
+        h=r.get("history") or {}
+        d=h.get("direction")
+        if d in (-1,1) and (h.get("pressure_of_7") or 0)>=5 and r.get("ready"):
+            try:
+                watch=start(r,d)
+                if watch and valid(watch.get("t1")):
+                    review["checks"]["prebreak_watch"]=dict(
+                        side=d,pressure=h["pressure_of_7"],padded_barrier=watch["t1"],
+                        room=round(d*(watch["t1"]-r["quote"]),1))
+            except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
+                review["checks"]["prebreak_watch"]="incomplete"
     if stage=="pass" and s and s.get("trigger") is not None:
         reason=extension_guard(one,s)
         if reason:
