@@ -20,6 +20,7 @@ RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
 LOG.info("BTC_EARLY_TURN_ENABLED closed_break=True min_volume=1.25 first_barrier=True")
 LOG.info("BTC_STAIRS_RISK_V2 buffer=1.25ATR target=net_floor_capped")
+LOG.info("BTC_ORIGIN_STRUCTURE_V1 conditional_only=true")
 LOG.info("BTC_RR_POLICY floor=%s reference=%s target=first", RR_FLOOR, RR_REFERENCE)
 
 def rr_band(rr):
@@ -336,17 +337,6 @@ def stairs_setup(r,state,direction):
     if (wt.get("cross")==-d and wt.get("extreme")) or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m")):return None,"divergence"
     if any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",())):return None,"opposite"
     level=d*max(max(c),d*one["vwap20"])
-    # Only discount one explicitly weak zone without swing or pivot confluence.
-    if min(d*scores["5m"],d*scores["15m"])>=3 and h.get("direction")==d and (h.get("pressure_of_7") or 0)>=5:
-        key="resistance" if d==1 else "support"
-        swing="swing_high" if d==1 else "swing_low"
-        protected=[f.get(k,{}).get(swing) for k in ("5m","15m","1h","4h")]
-        protected+=h["pivots"].get("above" if d==1 else "below",[])
-        zone=min((z for z in h[key] if d*(z[0 if d==1 else 1]-q)>0),key=lambda z:d*z[0],default=None)
-        if (zone and len(zone)>=4 and zone[3]=="thin" and zone[2]<2 and
-                not any(valid(x) and zone[0]<=x<=zone[1] for x in protected)
-                and d*(zone[0 if d==1 else 1]-level)>max(10,.3*atr)):
-            r=dict(r,history={**h,key:[z for z in h[key] if z!=zone]})
     if d*(level-q)<0:return None,"crossed"
     return breakout_setup(r,state,direction,transition=True,stairs=(d,level))
 
@@ -462,7 +452,49 @@ def sequence_setup(r,state,direction,d,*,checks=None):
     return plan,reason
 
 
-def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None,sequence=None):
+def weak_barrier(r,d,level,*,participation):
+    """Find at most one isolated low-strength zone beyond the proposed break."""
+    h=r["history"]
+    side,pk=("resistance","above") if d==1 else ("support","below")
+    near,far=(0,1) if d==1 else (1,0)
+    atr=r["frames"]["1m"]["atr14"]
+    if not participation or h.get("direction")!=d or (h.get("pressure_of_7") or 0)<6:
+        return None
+    zones=h[side]
+    first=min((z for z in zones if d*(z[far]-level)>0),key=lambda z:d*z[near],default=None)
+    if not first or first[2]!=1 or first[3]!="thin" or d*(first[near]-level)<=max(10,.3*atr):
+        return None
+    margin=max(5,.2*atr)
+    lower,upper=first[0]-margin,first[1]+margin
+    pivots=h["pivots"].get(pk,[])
+    swing="swing_high" if d==1 else "swing_low"
+    frames=r["frames"]
+    protected=pivots+[frames.get(tf,{}).get(swing) for tf in ("3m","5m","15m","1h","4h")]
+    pocs=[p["POC"] for p in (h.get("profiles") or {}).values()]
+    overlapping=any(z!=first and z[0]<=upper and z[1]>=lower for z in zones)
+    supported=any(valid(v) and lower<=v<=upper for v in protected)
+    at_poc=any(z[0]<=upper and z[1]>=lower for z in pocs)
+    # Three returned pivots can conceal a more distant pivot.
+    pivot_covered=len(pivots)<3 or d*(pivots[-1]-first[far])>margin
+    return first if pivot_covered and not (overlapping or supported or at_poc) else None
+
+
+def structural_view(r,d,level,*,participation):
+    """Retain strong structure even when a lone profile band may be traversable."""
+    h=r["history"]
+    side,pk=("resistance","above") if d==1 else ("support","below")
+    near=0 if d==1 else 1
+    swing="swing_high" if d==1 else "swing_low"
+    frames=r["frames"]
+    weak=weak_barrier(r,d,level,participation=participation)
+    zones=[z for z in h[side] if z!=weak]
+    pocs=[p["POC"] for p in (h.get("profiles") or {}).values()]
+    strong=[frames[k].get(swing) for k in ("1h","4h") if frames.get(k,{}).get("status")=="fresh"]
+    pivots=[*h["pivots"].get(pk,[]),*(z[near] for z in pocs),*(v for v in strong if valid(v))]
+    return dict(r,history={**h,side:zones,"pivots":{**h["pivots"],pk:pivots}}),weak
+
+
+def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None,sequence=None,trace=None):
     """Conditional only: quote must still be on the near side of a closed 5m level."""
     tr=r.get("trend") or {}
     d=tr.get("center_direction")
@@ -497,6 +529,20 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
         for z in sorted(zones,key=lambda z:d*z[0]):
             if z[0]<=level+d*max(5,.15*atr)<=z[1]:
                 level=z[1 if d==1 else 0]
+    original_zones=None
+    if stairs:
+        if not all(valid(v) for v in (q,level,atr,one.get("close"))):return None,"data"
+        h=r.get("history") or {}
+        if not all(k in h for k in ("resistance","support","pivots")):return None,"history"
+        original_zones=h["resistance" if d==1 else "support"]
+        aligned=min(d*tr["frames"][k]["score"] for k in ("5m","15m"))>=3
+        recent=one["volume_window"][-3:]
+        participation=aligned and sum(min(v,2) for _,v,_ in recent)>=1.5
+        r,weak=structural_view(r,d,level,participation=participation)
+        if weak:
+            why["thin"]=[weak[:2]]
+        if trace is not None:
+            trace.update(initial_level=level,thin=why["thin"])
     # If a nearby swing would immediately invalidate the projected room,
     # require a break of the outer level too, then price the entire plan again.
     original_level=level
@@ -510,6 +556,8 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
             level=lbank_transition.boundary(r,d,level)
             if level is None:return None,"distant_zone"
     if transition:
+        if trace is not None:
+            trace["candidate_level"]=level
         level=lbank_transition.boundary(r,d,level)
         if why.get("quiet"):
             review_level="near" if level is not None else "distant"
@@ -543,9 +591,11 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
         return None,"cooldown"
     raw=level+d*max(5,.15*atr,ask-bid)
     trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
+    if trace is not None:
+        trace["trigger"]=trigger
     if d*(trigger-edge(r,d))<=0:return None,"already_crossed"
-    for zone in h["resistance" if d==1 else "support"]:
-        if zone[0]<=trigger<=zone[1]:return None,"inside_zone"
+    zones=h["resistance" if d==1 else "support"] if original_zones is None else original_zones
+    if any(z[0]<=trigger<=z[1] for z in zones):return None,"inside_zone"
     # Use the projected entry to locate the NEXT obstacle, never to fake a fill.
     if transition:r=lbank_transition.after_trigger(r,d,trigger,why)
     plan=start(dict(r,quote=trigger),d)
@@ -555,6 +605,10 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     if stairs:stair_risk(plan,d,level,atr)
     if d*(q-plan["stop"])<=0:return None,"pre_invalid"
     stage,msg=assess(r,plan,early=transition)
+    if trace is not None:
+        trace.update(stop=plan["stop"],target=plan["t1"])
+    if stage=="pass" and stairs and why.get("thin"):
+        msg+="\n중간 약한 매물대 %s~%s 통과 가정" % tuple(why["thin"][0])
     if stage!="pass" and d*(plan["t1"]-trigger)<MIN_TARGET_DISTANCE:
         LOG.info("BTC_ROOM_CHECK at=%s side=%s trigger=%s target=%s stop=%s distance=%.1f unseeded=%s",r["at"],d,trigger,plan["t1"],plan["stop"],d*(plan["t1"]-trigger),bool(transition and why.get("unseeded")))
     if level!=original_level:
@@ -687,25 +741,14 @@ def clearance_setup(r,state,direction,trace,*,coil=False):
     trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
     if d*(trigger-edge(r,d))<=0 or any(z[0]<=trigger<=z[1] for z in zones):
         return None,"crossed"
-    # Discount at most one isolated, single-source low-strength band.
-    # Preserve every pivot, multi-frame swing, POC and overlapping cluster.
-    future=sorted([z for z in zones if d*(z[near]-trigger)>0],key=lambda z:d*z[near])
-    kept=list(zones)
-    if future and burst and h["pressure_of_7"]>=6:
-        z=future[0]
-        margin=max(5,atr*.2)
-        isolated=all(v==z or v[1]<z[0]-margin or v[0]>z[1]+margin for v in zones)
-        backed=any(z[0]-margin<=p<=z[1]+margin for p in protected)
-        poc=any(p["POC"][0]<=z[1] and p["POC"][1]>=z[0] for p in h["profiles"].values())
-        # History returns only the nearest three pivots.
-        covered=len(pivots)<3 or d*(pivots[-1]-z[far])>margin
-        if z[3]=="thin" and z[2]==1 and isolated and covered and not backed and not poc:
-            kept.remove(z)
-            trace["thin"]=z[:2]
+    weak=weak_barrier(r,d,trigger,participation=burst or steady)
+    kept=[z for z in zones if z!=weak]
+    if weak:
+        trace["thin"]=weak[:2]
     view=dict(r,history={**h,side:kept,"pivots":{**h["pivots"],pk:protected}})
     plan=start(dict(view,quote=trigger),d)
     if not plan:return None,"no_target"
-    if trace.get("thin") and not any(d*(p-trigger)>0 for p in pivots+[z[near] for z in kept]):
+    if trace.get("thin") and not any(d*(p-trigger)>0 for p in protected+[z[near] for z in kept]):
         return None,"unconfirmed_target"
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1),
                 priority=dict(transition=True,quiet=None if burst else "stairs",
@@ -834,6 +877,78 @@ def _track(o,r,bars,key):
             else:state.pop(key,None)
             o.save_trend_state()
         return
+
+
+def origin_setup(r,state,direction,trace):
+    """Independent closed-bar evidence. Only a future continuation can qualify."""
+    tr=r["trend"]
+    f=r["frames"]
+    if not r.get("ready") or not tr.get("ready") or r.get("signal_conflict"):
+        return None,"data"
+    scores={}
+    for k in ("1m","3m","5m","15m","1h"):
+        x=tr["frames"][k]
+        if not x.get("ready") or f[k]["status"]!="fresh" or not isfinite(x["score"]):
+            return None,"data"
+        scores[k]=x["score"]
+    d=1 if scores["15m"]>0 else -1
+    if (direction not in (None,d) or d*scores["15m"]<2 or d*scores["1h"]<1
+        or d*scores["1m"]<2 or tr.get("macro_direction")==-d or tr.get("opposite_evidence")
+        or tr.get("phase")=="invalidated" or tr.get("center_guard_reason") not in (None,"center_unconfirmed")
+        or tr.get("guard_reason") not in (None,"center_unconfirmed","countertrend_not_confirmed")
+        or any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",()))):
+        return None,"conflict"
+    one=f["1m"]
+    rows=one.get("volume_window") or []
+    if len(rows)!=6 or any(len(x)!=3 or not all(valid(v) for v in x) for x in rows):
+        return None,"window"
+    closes,vol,refs=zip(*rows)
+    q,atr=r["quote"],one["atr14"]
+    if (not all(valid(x) for x in (q,atr,one["vwap20"],one["volume_multiple"]))
+        or closes[-1]!=one["close"] or abs(vol[-1]-one["volume_multiple"])>1e-6
+        or abs(refs[-1]-one["vwap20"])>.1 or abs(q-closes[-1])>.5*atr):
+        return None,"stale_window"
+    c=[d*x for x in closes]
+    if (d*(refs[-1]-refs[-3])<=0 or min(d*q,c[-1])<=d*refs[-1]
+        or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m"))):
+        return None,"fade"
+    strength=sum(min(v,2) for v in vol[-3:])
+    advance=c[-1]-c[-4]
+    paths=[]
+    if d*scores["5m"]<2 and c[-1]>c[-2]>c[-3] and advance>=atr and vol[-1]>=1:
+        paths.append("turn")
+    if d*scores["3m"]>=0 and c[-1]>max(c[:-1]) and advance>=.6*atr and strength>=2:
+        paths.append("break")
+    if (d*scores["5m"]>=2 and d*scores["3m"]>=0 and min(c[3:])>min(c[:3])
+        and sum(b>a for a,b in zip(c,c[1:]))>=3 and c[-1]>c[-2]
+        and d*(refs[-1]-refs[0])>0 and strength>=1.5 and advance>=.35*atr):
+        paths.append("steps")
+    minute=one["last_close_epoch"]
+    if not 0<=r["at"]-minute<35:
+        return None,"stale_minute"
+    watch=state.get("origin_watch") or {}
+    if (watch.get("side")==d and 0<minute-watch["start"]<=300
+        and minute-watch["last"] in (0,60) and d*(q-watch["base"])>=0
+        and c[-1]>=c[-2] and vol[-1]>=.2):
+        paths.append("continuation")
+        state["origin_watch"]=dict(watch,last=minute)
+    elif paths and d*(q-refs[-1])<3*atr:
+        state["origin_watch"]=dict(side=d,base=q,start=minute,last=minute)
+    else:
+        state.pop("origin_watch",None)
+    if not paths:return None,"pattern"
+    trace.update(paths=paths,side=d)
+    if d*(q-refs[-1])>=3*atr:return None,"extended_quote"
+    swing=one["swing_high" if d==1 else "swing_low"]
+    if not valid(swing):return None,"level"
+    level=d*max(d*q,max(c[-3:]),d*swing)
+    if not valid(level):return None,"level"
+    plan,msg=breakout_setup(r,state,direction,transition=True,stairs=(d,level),trace=trace)
+    if not plan:return None,msg
+    block=extension_guard(one,plan)
+    if block:return None,block
+    plan["priority"]["origin"]=paths
+    return plan,msg
 
 
 def _evaluate(o,r,bars,review):
@@ -991,6 +1106,15 @@ def _evaluate(o,r,bars,review):
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
             trace["result"]="incomplete"
             LOG.warning("BTC_CLEARANCE_INCOMPLETE at=%s",now,exc_info=True)
+    if stage!="pass" and (not s or room_rejection):
+        origin={}
+        try:
+            candidate,detail=origin_setup(r,state,s["d"] if s else direction,origin)
+            origin["result"]="pass" if candidate else detail
+            if candidate:s,stage,msg=candidate,"pass",detail
+        except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
+            origin["result"]="incomplete"
+        review["checks"]["origin"]=origin
     # Record pressure before breakout separately from any executable plan.
     if stage!="pass":
         h=r.get("history") or {}
