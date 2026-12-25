@@ -836,6 +836,76 @@ def _track(o,r,bars,key):
         return
 
 
+def origin_setup(r,state,direction,trace):
+    """Independent closed-bar evidence. Only a future continuation can qualify."""
+    tr=r["trend"]
+    f=r["frames"]
+    if not r.get("ready") or not tr.get("ready") or r.get("signal_conflict"):
+        return None,"data"
+    scores={}
+    for k in ("1m","3m","5m","15m","1h"):
+        x=tr["frames"][k]
+        if not x.get("ready") or f[k]["status"]!="fresh" or not isfinite(x["score"]):
+            return None,"data"
+        scores[k]=x["score"]
+    d=1 if scores["15m"]>0 else -1
+    if (direction not in (None,d) or d*scores["15m"]<2 or d*scores["1h"]<1
+        or d*scores["1m"]<2 or tr.get("macro_direction")==-d or tr.get("opposite_evidence")
+        or tr.get("phase")=="invalidated" or tr.get("center_guard_reason") not in (None,"center_unconfirmed")
+        or tr.get("guard_reason") not in (None,"center_unconfirmed","countertrend_not_confirmed")
+        or any(p.get("triggered") and p.get("direction")==-d for p in r.get("plans",()))):
+        return None,"conflict"
+    one=f["1m"]
+    rows=one.get("volume_window") or []
+    if len(rows)!=6 or any(len(x)!=3 or not all(valid(v) for v in x) for x in rows):
+        return None,"window"
+    closes,vol,refs=zip(*rows)
+    q,atr=r["quote"],one["atr14"]
+    if (not all(valid(x) for x in (q,atr,one["vwap20"],one["volume_multiple"]))
+        or closes[-1]!=one["close"] or abs(vol[-1]-one["volume_multiple"])>1e-6
+        or abs(refs[-1]-one["vwap20"])>.1 or abs(q-closes[-1])>.5*atr):
+        return None,"stale_window"
+    c=[d*x for x in closes]
+    if (d*(refs[-1]-refs[-3])<=0 or min(d*q,c[-1])<=d*refs[-1]
+        or any((f[k].get("macd") or {}).get("div")==-d for k in ("3m","5m"))):
+        return None,"fade"
+    strength=sum(min(v,2) for v in vol[-3:])
+    advance=c[-1]-c[-4]
+    paths=[]
+    if d*scores["5m"]<2 and c[-1]>c[-2]>c[-3] and advance>=atr and vol[-1]>=1:
+        paths.append("turn")
+    if d*scores["3m"]>=0 and c[-1]>max(c[:-1]) and advance>=.6*atr and strength>=2:
+        paths.append("break")
+    if (d*scores["5m"]>=2 and d*scores["3m"]>=0 and min(c[3:])>min(c[:3])
+        and sum(b>a for a,b in zip(c,c[1:]))>=3 and c[-1]>c[-2]
+        and d*(refs[-1]-refs[0])>0 and strength>=1.5 and advance>=.35*atr):
+        paths.append("steps")
+    minute=one["last_close_epoch"]
+    watch=state.get("origin_watch") or {}
+    if (watch.get("side")==d and 0<minute-watch["start"]<=300
+        and minute-watch["last"] in (0,60) and d*(q-watch["base"])>=0
+        and c[-1]>=c[-2] and vol[-1]>=.2):
+        paths.append("continuation")
+        state["origin_watch"]=dict(watch,last=minute)
+    elif paths and d*(q-refs[-1])<3*atr:
+        state["origin_watch"]=dict(side=d,base=q,start=minute,last=minute)
+    else:
+        state.pop("origin_watch",None)
+    if not paths:return None,"pattern"
+    trace.update(paths=paths,side=d)
+    if d*(q-refs[-1])>=3*atr:return None,"extended_quote"
+    swing=one["swing_high" if d==1 else "swing_low"]
+    if not valid(swing):return None,"level"
+    level=d*max(d*q,max(c[-3:]),d*swing)
+    if not valid(level):return None,"level"
+    plan,msg=breakout_setup(r,state,direction,transition=True,stairs=(d,level))
+    if not plan:return None,msg
+    block=extension_guard(one,plan)
+    if block:return None,block
+    plan["priority"]["origin"]=paths
+    return plan,msg
+
+
 def _evaluate(o,r,bars,review):
     state=o.last_move
     now=r["at"]
@@ -991,6 +1061,15 @@ def _evaluate(o,r,bars,review):
         except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
             trace["result"]="incomplete"
             LOG.warning("BTC_CLEARANCE_INCOMPLETE at=%s",now,exc_info=True)
+    if stage!="pass" and not s:
+        origin={}
+        try:
+            candidate,detail=origin_setup(r,state,direction,origin)
+            origin["result"]="pass" if candidate else detail
+            if candidate:s,stage,msg=candidate,"pass",detail
+        except (KeyError,TypeError,ValueError,ArithmeticError,IndexError,AttributeError):
+            origin["result"]="incomplete"
+        review["checks"]["origin"]=origin
     # Record pressure before breakout separately from any executable plan.
     if stage!="pass":
         h=r.get("history") or {}
