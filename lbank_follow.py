@@ -19,6 +19,7 @@ LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
 LOG.info("BTC_EARLY_TURN_ENABLED closed_break=True min_volume=1.25 first_barrier=True")
+LOG.info("BTC_STAIRS_RISK_V2 buffer=1.25ATR target=net_floor_capped")
 LOG.info("BTC_RR_POLICY floor=%s reference=%s target=first", RR_FLOOR, RR_REFERENCE)
 
 def rr_band(rr):
@@ -280,6 +281,20 @@ def assess(r,s,*,early=False,coil=False):
     return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
 
+def stair_risk(plan,d,level,atr):
+    """Buffer breakout noise, then cap TP1 without extending through resistance."""
+    def outward(x):
+        return (ceil(x*10) if d>0 else floor(x*10))/10
+    stop=-outward(-level+d*1.25*atr)
+    worst=outward(plan["trigger"]+d*min(10,.15*atr))
+    loss=d*(worst-stop)+.0007*worst+.0008*stop
+    required=(d*worst+.0007*worst+RR_FLOOR*loss)/(d-.0008)
+    target=outward(worst+d*max(MIN_TARGET_DISTANCE,d*(required-worst)))
+    plan["stop"]=stop
+    if d*(plan["t1"]-target)>0:
+        plan["t1"]=target
+
+
 def stairs_setup(r,state,direction):
     """Trend continuation on a shallow pullback, conditional trigger only."""
     tr=r.get("trend") or {}
@@ -537,6 +552,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     if not plan:return None,"no_target"
     if ranked or transition:plan["priority"]=why
     plan.update(trigger=trigger,level=level,stop=round(level-d*atr,1))
+    if stairs:stair_risk(plan,d,level,atr)
     if d*(q-plan["stop"])<=0:return None,"pre_invalid"
     stage,msg=assess(r,plan,early=transition)
     if stage!="pass" and d*(plan["t1"]-trigger)<MIN_TARGET_DISTANCE:
