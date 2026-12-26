@@ -90,9 +90,15 @@ def audit(r,review,follow):
     ctx=review.get("ctx")
     d=info["bias"]
     one=r["frames"]["1m"]
-    info.update(audit_version=1,t=one.get("last_close_epoch"),price=r["quote"],state=review["decision"],
+    info.update(audit_version=2,t=one.get("last_close_epoch"),evaluated_at=r["at"],price=r["quote"],state=review["decision"],
                 refresh=review.get("refresh",False),side=review["side"],checks=review.get("checks",{}),patterns=ctx["tags"] if ctx else None,
                 stop=review.get("stop"),target=review.get("target"),paper=0)
+    # Keep both hypothetical directions for post-event research only.
+    # An audit error must never interrupt the existing decision log.
+    try:
+        info["prebreak_diag"]={str(side):follow.prebreak_diagnostic(r,side) for side in (-1,1)}
+    except (KeyError,TypeError,ValueError,IndexError,ArithmeticError,AttributeError):
+        info["prebreak_diag"]={"error":"incomplete"}
     if review.get("pressure"):
         info.update(pressure=review["pressure"],pressure_entry=review.get("pressure_entry",False))
     if d and r.get("ready") and not r.get("signal_conflict"):
@@ -154,7 +160,13 @@ def save(path,info,bars):
         if t%900==0:
             for tab in ("paired_v2","outcomes_v2"):
                 db.execute("DELETE FROM "+tab+" WHERE t<?",(t-14*86400,))
-        db.execute("INSERT OR IGNORE INTO paired_v2 VALUES(?,?)",(t,json.dumps(info,ensure_ascii=False)))
+        # Keep complete diagnostics in runtime logs; retain only reason codes
+        # in the 14-day SQLite study to limit storage growth.
+        stored=dict(info)
+        if "prebreak_diag" in stored:
+            stored["prebreak_diag"]={k:{"blocks":p.get("blocks",["unknown"])}
+                for k,p in stored["prebreak_diag"].items() if isinstance(p,dict)}
+        db.execute("INSERT OR IGNORE INTO paired_v2 VALUES(?,?)",(t,json.dumps(stored,ensure_ascii=False)))
         recent=db.execute("SELECT t,data FROM paired_v2 WHERE t>=? AND t<? ORDER BY t",(t-600,t-300))
         lbank_alert_audit.missed_window(rows,[(ts,json.loads(blob)) for ts,blob in recent],t)
         for n in WINDOWS:

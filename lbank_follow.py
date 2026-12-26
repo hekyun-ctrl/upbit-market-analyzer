@@ -18,6 +18,8 @@ LOG.info("BTC_SEQUENCE_POLICY_V2 conditional_only=true retry_short_room=true clo
 MIN_TARGET_DISTANCE = 130
 LOG.info("BTC_TARGET_DISTANCE min_usdt=%d", MIN_TARGET_DISTANCE)
 RR_FLOOR = 1.5
+INVALID_TARGET = "목표가 진입 방향과 불일치"
+LOG.info("BTC_PREBREAK_DIAGNOSTIC_V3 shadow_only=true")
 RR_REFERENCE = 1.8  # Display only. Eligibility uses the unrounded first-target ratio.
 LOG.info("BTC_EARLY_TURN_ENABLED closed_break=True min_volume=1.25 first_barrier=True")
 LOG.info("BTC_STAIRS_RISK_V2 buffer=1.25ATR target=net_floor_capped")
@@ -44,7 +46,7 @@ def edge(r,d):
     if valid(e) and valid(q) and abs(e-q)<=q*.0005:
         return max(e,q) if d==1 else min(e,q)
 
-def bound_targets(r,s):
+def bound_targets(r,s,*,log_cap=True):
     """Tighten only. Recheck pending plans as volatility and barriers move."""
     q=r["quote"]
     d=s["d"]
@@ -79,11 +81,11 @@ def bound_targets(r,s):
         (v for v in ordered if d*(v-s["t1"])>=atr and d*(v-q)<=second),None)
     s["t3"]=next((v for v in ordered if d*(v-s["t2"])>=atr and
                   d*(v-q)<=third),None) if s["t2"] is not None else None
-    if s["t1"]==cap:
+    if s["t1"]==cap and log_cap:
         LOG.info("BTC_TARGET_CAP side=%s quote=%s atr=%s first=%s second=%s",d,q,atr,cap,s["t2"])
 
 
-def start(r,d):
+def start(r,d,*,log_cap=True):
     f=r["frames"]
     one=f["1m"]
     g=f["15m"]
@@ -110,10 +112,86 @@ def start(r,d):
     if not valid(ref) or d*(q-ref)<=0:ref=q
     stop=round(ref-d*atr,1)
     plan=dict(d=d,at=r["at"],stop=stop,t1=targets[0],t2=next((t for t in targets[1:] if d*(t-targets[0])>=atr),None),phase="wait")
-    bound_targets(r,plan)
+    bound_targets(r,plan,log_cap=log_cap)
     return plan
 
 LOG.info("IMPULSE_POLICY enabled=true closed_1_3_5=true conditional_only=true")
+
+
+def prebreak_diagnostic(r,d):
+    """Independent, non-executable comparison of a future one-minute swing break.
+
+    No forecast, no sender, no position or trend mutation. Even when a
+    higher-timeframe filter blocks a side, keep its price/risk evidence.
+    """
+    f=r["frames"]; tr=r.get("trend") or {}; one=f["1m"]
+    h=r.get("history") or {}; q=r.get("quote"); atr=one.get("atr14")
+    scores={}
+    for k in ("1m","3m","5m","15m","1h"):
+        tf=tr.get("frames",{}).get(k,{})
+        score=tf.get("score")
+        if (f.get(k,{}).get("status")!="fresh" or not tf.get("ready")
+                or not isinstance(score,(int,float)) or not isfinite(score)):
+            return {"blocks":["data"]}
+        scores[k]=score
+    if (d not in (-1,1) or not r.get("ready") or not tr.get("ready")
+            or not all(valid(v) for v in (q,atr,one.get("close"),one.get("vwap20")))
+            or not 0<=r["at"]-one["last_close_epoch"]<35
+            or not all(isinstance(h.get(k),list) for k in ("support","resistance"))
+            or not isinstance(h.get("pivots"),dict)):
+        return {"blocks":["data"]}
+    key="swing_high" if d==1 else "swing_low"
+    level=one.get(key)
+    bid,ask=(r.get("depth") or {}).get("bid"),(r.get("depth") or {}).get("ask")
+    if not all(valid(v) for v in (level,bid,ask)) or not 0<ask-bid<=q*.0005 or not edge(r,d):
+        return {"blocks":["book_or_level"]}
+    blocks=[]
+    if d*scores["15m"]<0 or d*scores["1h"]<0:blocks.append("higher_opposite")
+    if tr.get("guard_reason") or tr.get("center_guard_reason"):blocks.append("trend_guard")
+    if tr.get("center_direction")!=d:blocks.append("center")
+    if min(d*scores[k] for k in ("1m","3m"))<1:blocks.append("timing")
+    if d*scores["5m"]<2:blocks.append("5m_alignment")
+    if r.get("signal_conflict") or alerts.opposing(r,d)[0]:blocks.append("opposite")
+    if d*(q-one["vwap20"])<=0:blocks.append("vwap")
+    volume=one.get("volume_multiple")
+    if not isinstance(volume,(int,float)) or not isfinite(volume) or volume<1:blocks.append("volume")
+    if not 0<=d*(level-q)<=atr:blocks.append("distance")
+    # Use the same structural boundary rule as the existing transition route.
+    # If that rule cannot confirm a nearby band, the diagnostic remains blocked.
+    boundary=lbank_transition.boundary(r,d,level)
+    if boundary is None:
+        blocks.append("boundary")
+    else:
+        level=boundary
+    trigger=d*ceil((d*level+max(5,.15*atr,ask-bid))*10)/10
+    worst=d*ceil((d*trigger+min(10,.15*atr))*10)/10
+    if d*(trigger-edge(r,d))<=0:blocks.append("crossed")
+    zones=h["resistance" if d==1 else "support"]
+    if any(z[0]<=trigger<=z[1] for z in zones):blocks.append("inside_zone")
+    stop=round(level-d*atr,1)
+    plan=start(dict(r,quote=trigger),d,log_cap=False)
+    # Record leading momentum without making every oscillator a veto.
+    macd_turn=[k for k in ("1m","3m","5m","15m")
+               if d*((f[k].get("macd") or {}).get("hist") or 0)<0
+               and d*((f[k].get("macd") or {}).get("delta") or 0)>0]
+    wt=one.get("wt") or {}
+    ppo=one.get("ppo") or {}
+    diag={"blocks":blocks,"trigger":trigger,"stop":stop,
+          "macd_approaching":macd_turn,"wt_cross":wt.get("cross"),
+          "ppo_delta":round(ppo["delta"],5) if isinstance(ppo.get("delta"),(int,float)) and isfinite(ppo["delta"]) else None}
+    if not plan:
+        blocks.append("no_target")
+        return diag
+    target=plan["t1"]; room=d*(target-worst)
+    risk=d*(worst-stop); loss=risk+.0007*worst+.0008*stop
+    gain=room-.0007*worst-.0008*target
+    if room<=0:blocks.append("invalid_target")
+    elif room<MIN_TARGET_DISTANCE:blocks.append("short_room")
+    if not 0<risk<=worst*.006 or d*(q-stop)<=0:blocks.append("risk")
+    rr=gain/loss if loss>0 else None
+    if rr is None or rr<RR_FLOOR:blocks.append("net_rr")
+    diag.update(target=target,room=round(room,1),rr=round(rr,3) if rr is not None else None)
+    return diag
 
 
 def impulse_evidence(r, d, level):
@@ -271,6 +349,7 @@ def assess(r,s,*,early=False,coil=False):
     if now-s["at"]>=900:return "end","15분 관찰 만료"
     if not valid(one.get("atr14")) or not valid(q) or one.get("status")!="fresh" or not 0<=now-one["last_close_epoch"]<35:return "wait","최신 시세 확인 중"
     if d*(q-stop)<=0 or d*(one["close"]-stop)<=0:return "end","무효화 가격 이탈"
+    if d*(t-q)<=0:return "end",INVALID_TARGET
     if d*(t-q)<MIN_TARGET_DISTANCE:return "end",f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"
     for zone in (r.get("history") or {}).get("resistance" if d==1 else "support",[]):
         barrier=zone[0 if d==1 else 1]
@@ -305,6 +384,7 @@ def assess(r,s,*,early=False,coil=False):
     e=trigger if trigger is not None else edge(r,d)
     if not e:return "wait","호가 확인 중"
     worst=(ceil((e+d*min(10,one["atr14"]*.15))*10) if d>0 else floor((e+d*min(10,one["atr14"]*.15))*10))/10
+    if d*(t-worst)<=0:return "wait",INVALID_TARGET
     if d*(t-worst)<MIN_TARGET_DISTANCE:return "wait",f"호가 반영 후 {MIN_TARGET_DISTANCE}달러 미달"
     risk=d*(worst-stop)
     if not 0<risk<=worst*.006 or d*(q-stop)<one["atr14"]*.75:return "wait","손절폭 부적합"
@@ -672,7 +752,8 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
     if stage=="pass" and stairs and why.get("thin"):
         msg+="\n중간 약한 매물대 %s~%s 통과 가정" % tuple(why["thin"][0])
     if stage!="pass" and d*(plan["t1"]-trigger)<MIN_TARGET_DISTANCE:
-        LOG.info("BTC_ROOM_CHECK at=%s side=%s trigger=%s target=%s stop=%s distance=%.1f unseeded=%s",r["at"],d,trigger,plan["t1"],plan["stop"],d*(plan["t1"]-trigger),bool(transition and why.get("unseeded")))
+        LOG.info("BTC_ROOM_CHECK at=%s side=%s trigger=%s target=%s stop=%s distance=%.1f unseeded=%s geometry=%s",r["at"],d,trigger,plan["t1"],plan["stop"],d*(plan["t1"]-trigger),bool(transition and why.get("unseeded")),
+                 "invalid_target" if d*(plan["t1"]-trigger)<=0 else "short_room")
     if level!=original_level:
         LOG.info("BTC_OUTER_LEVEL side=%s original=%s level=%s trigger=%s result=%s",d,original_level,level,trigger,stage)
     return (plan,msg) if stage=="pass" else (None,msg)
@@ -1130,7 +1211,7 @@ def _evaluate(o,r,bars,review):
         # Re-evaluate an obsolete target on fresh evidence only. Do not reset
         # expired or stopped trades, override conflicts or reverse a signal.
         if candidate and ((s and (s["d"]!=candidate["d"] or
-                            msg!=f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만" or
+                            msg not in (INVALID_TARGET,f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만") or
                             s["d"]*(s["t1"]-r["quote"])>0 or
                             s["d"]*(s["t1"]-one["close"])>0))
                           or direction not in (None,candidate["d"])):
@@ -1159,7 +1240,7 @@ def _evaluate(o,r,bars,review):
             LOG.exception("BTC_PRESSURE_ERROR")
     # A new conditional plan has its own trigger, stop and worst-price cost
     # calculation. A rejected market entry cannot supply any of its prices.
-    room_rejection=msg in (f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만",
+    room_rejection=msg in (INVALID_TARGET,f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만",
         f"호가 반영 후 {MIN_TARGET_DISTANCE}달러 미달",
         f"예상 순손익비 {RR_FLOOR} 미달","목표 앞 주요 매물대 확인")
     if (stage!="pass" and (not s or (s["d"]==(r.get("trend") or {}).get("center_direction")
@@ -1186,7 +1267,7 @@ def _evaluate(o,r,bars,review):
     # A market plan ending solely for lack of room can hide a same-side
     # breakout beyond a nearby obstacle. Re-price from scratch, never revive
     # an expired, invalidated or opposite plan.
-    retry_room=stage=="end" and msg==f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만"
+    retry_room=stage=="end" and msg in (INVALID_TARGET,f"1차 목표까지 {MIN_TARGET_DISTANCE}달러 미만")
     if seq and stage!="pass" and (not s or (s["d"]==seq and (stage=="wait" or retry_room))):
         try:
             if retry_room:
