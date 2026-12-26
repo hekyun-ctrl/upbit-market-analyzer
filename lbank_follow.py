@@ -11,6 +11,7 @@ import lbank_alert_audit as alerts
 
 LOG=logging.getLogger("btc_follow")
 KEY="follow300_v1"
+LOG.info("BTC_EXIT_POLICY_V3 adaptive=true retry=verified_miss")
 LOG.info("BTC_STAIRS_V1 conditional_only=true")
 LOG.info("BTC_STACKED_BREAK_V1 conditional_only=true")
 LOG.info("BTC_SEQUENCE_POLICY_V2 conditional_only=true retry_short_room=true closed_turn=true")
@@ -220,6 +221,44 @@ def early_turn(r):
     s.update(t2=None,t3=None,early=True)
     return s,"detected"
 
+def first_exit(r,d,worst,stop,target):
+    """Only shorten an eligible target. Never widen risk or skip a barrier."""
+    one=r["frames"]["1m"]
+    atr=one["atr14"]
+    h=r.get("history") or {}
+    macd=r["frames"]["5m"].get("macd") or {}
+    aligned=h.get("direction")==d and (h.get("pressure_of_7") or 0)>=5
+    accelerating=d*(macd.get("delta") or 0)>0 and d*(macd.get("hist") or 0)>0
+    burst=aligned and accelerating and one["volume_multiple"]>=1.5
+    # Volatility budgets are soft. Cost-adjusted RR is a hard constraint.
+    cap=min(400,4*atr) if burst else min(300,3*atr) if aligned else min(220,2.5*atr)
+    loss=d*(worst-stop)+.0007*worst+.0008*stop
+    required=(d*worst+.0007*worst+RR_FLOOR*loss)/(d-.0008)
+    distance=max(MIN_TARGET_DISTANCE,cap,d*(required-worst))
+    proposed=d*ceil((d*worst+distance)*10)/10
+    gain=d*(proposed-worst)-.0007*worst-.0008*proposed
+    if d*(target-proposed)>0 and gain/loss>=RR_FLOOR and d*(proposed-worst)>=MIN_TARGET_DISTANCE:
+        return proposed
+    return target
+
+
+def retry_allowed(prev,r,d,level,atr):
+    """One fresh approach after a verified miss, never replay a stale trigger."""
+    if not prev or not all(k in prev for k in ("at","level","trigger")) or prev.get("outcome")!="untouched" or prev.get("renewed"):return False
+    if prev.get("d")!=d or not 180<=r["at"]-prev["at"]<900:return False
+    if abs(level-prev["level"])>=.5*atr:return False
+    one=r["frames"]["1m"]
+    rows=one.get("volume_window") or []
+    if len(rows)!=6 or any(len(x)!=3 or not all(valid(v) for v in x) for x in rows):return False
+    c,v,w=zip(*rows)
+    return (c[-1]==one["close"] and one["last_close_epoch"]>prev["at"]+120
+            and d*(c[-1]-c[-2])>0 and d*(c[-2]-c[-3])>0
+            and d*(level-c[-1])>=0 and d*(level-c[-1])<=.5*atr
+            and d*(level-prev["trigger"])<=0 and d*(r["quote"]-prev["trigger"])<0
+            and d*(w[-1]-w[-3])>0 and v[-1]>=1 and sum(min(x,2) for x in v[-3:])>=3
+            and all(d*(x-prev["trigger"])<0 for x in c[-3:]))
+
+
 def assess(r,s,*,early=False,coil=False):
     d=s["d"];q=r["quote"];now=r["at"];f=r["frames"]
     trigger=s.get("trigger")
@@ -275,12 +314,35 @@ def assess(r,s,*,early=False,coil=False):
     band=rr_band(rr)
     LOG.info("BTC_FIRST_RR direction=%d net=%.5f band=%s",d,rr,band)
     if band=="below":return "wait",f"예상 순손익비 {RR_FLOOR} 미달"
+    return "pass",entry_message(s,q,worst,rr)
+
+
+def entry_message(s,q,worst,rr):
+    d,stop,t=s["d"],s["stop"],s["t1"]
+    band=rr_band(rr)
     note=f" · {RR_REFERENCE} 미만" if band=="flex" else ""
     lo,hi=sorted([round(q,1),worst])
     second=f'{s["t2"]:,.1f}' if s["t2"] else "미확인"
     third=f' / 3차 {s["t3"]:,.1f}' if s.get("t3") else ""
-    return "pass",(f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
+    return (f"진입 검토 {lo:,.1f}~{hi:,.1f} · 60초 유효\n손절·무효 {stop:,.1f} · 목표 1차 {t:,.1f} / 2차 {second}{third}\n"
                    f"남은 폭 {d*(t-worst):,.1f}달러 · 1차 예상 순손익비 {floor(rr*100)/100:.2f}배{note}\n범위 밖 추격 금지 · 자동주문 없음")
+
+def price_notice(r,s,msg):
+    """Reprice only after all eligibility and duplicate checks."""
+    d,q,stop,t=s["d"],s["trigger"],s["stop"],s["t1"]
+    worst=d*ceil((d*q+min(10,r["frames"]["1m"]["atr14"]*.15))*10)/10
+    loss=d*(worst-stop)+.0007*worst+.0008*stop
+    if loss<=0:return msg
+    adjusted=first_exit(r,d,worst,stop,t)
+    if adjusted==t:return msg
+    rr=(d*(adjusted-worst)-.0007*worst-.0008*adjusted)/loss
+    old=entry_message(s,q,worst,(d*(t-worst)-.0007*worst-.0008*t)/loss)
+    if not msg.startswith(old):return msg
+    revised=entry_message(dict(s,t1=adjusted),q,worst,rr)
+    LOG.info("BTC_FIRST_EXIT_V3 original=%s adjusted=%s worst=%s stop=%s rr=%.5f",t,adjusted,worst,stop,rr)
+    s["t1"]=adjusted
+    return revised+msg[len(old):]
+
 
 def stair_risk(plan,d,level,atr):
     """Buffer breakout noise, then cap TP1 without extending through resistance."""
@@ -587,7 +649,7 @@ def breakout_setup(r,state,direction,*,ranked=False,transition=False,stairs=None
         r,why=lbank_priority.rank(r,d)
         if not r:return None,why
     prev=state.get("break_notice") or {}
-    if alerts.cooldown(prev,r["at"],d,level,atr):
+    if alerts.cooldown(prev,r["at"],d,level,atr) and not retry_allowed(prev,r,d,level,atr):
         return None,"cooldown"
     raw=level+d*max(5,.15*atr,ask-bid)
     trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
@@ -736,13 +798,16 @@ def clearance_setup(r,state,direction,trace,*,coil=False):
     trace["boundary"]=level
     if d*(level-q)>=atr:return None,"distant"
     if d*(level-q)<0:return None,"already_crossed"
-    if alerts.cooldown(state.get("break_notice"),r["at"],d,level,atr):return None,"cooldown"
+    prev=state.get("break_notice")
+    if alerts.cooldown(prev,r["at"],d,level,atr) and not retry_allowed(prev,r,d,level,atr):
+        return None,"cooldown"
     raw=level+d*pad
     trigger=(ceil(raw*10) if d==1 else floor(raw*10))/10
     if d*(trigger-edge(r,d))<=0 or any(z[0]<=trigger<=z[1] for z in zones):
         return None,"crossed"
     weak=weak_barrier(r,d,trigger,participation=burst or steady)
     kept=[z for z in zones if z!=weak]
+    if weak and not any(d*(z[near]-weak[far])>0 for z in kept):return None,"unconfirmed_target"
     if weak:
         trace["thin"]=weak[:2]
     view=dict(r,history={**h,side:kept,"pivots":{**h["pivots"],pk:protected}})
@@ -951,6 +1016,44 @@ def origin_setup(r,state,direction,trace):
     return plan,msg
 
 
+def protection_study(state,one,bars):
+    """Post-window extremes only. No fill inference, orders or notifications."""
+    study=state.get("exit_study_v3")
+    if not study:return
+    prev=state.get("break_notice") or {}
+    if prev.get("at")!=study["at"] or prev.get("outcome") in ("untouched","gap"):
+        state.pop("exit_study_v3",None)
+        return
+    if prev.get("outcome")!="possible":return
+    end=one["last_close_epoch"]
+    start=study["at"]//60*60+120
+    if end<=start:return
+    if end>start+3600:
+        state.pop("exit_study_v3",None)
+        return
+    rows={b[0]:b for b in bars if start<=b[0]<end}
+    d=study["d"]
+    ref=study["worst"]
+    favorable=adverse=0
+    status="open"
+    for t in range(start,end,60):
+        b=rows.get(t)
+        if not b or len(b)<4 or not valid(b[2]) or not valid(b[3]) or b[2]<b[3]:
+            status="gap"
+            break
+        high,low=(b[2],b[3]) if d==1 else (b[3],b[2])
+        favorable=max(favorable,d*(high-ref))
+        adverse=max(adverse,d*(ref-low))
+        hit=d*(high-study["target"])>=0
+        stop=d*(low-study["stop"])<=0
+        if hit or stop:
+            status="ambiguous" if hit and stop else "target" if hit else "stop"
+            break
+    LOG.info("BTC_PROTECT_STUDY at=%s fill=unknown post_window=true mfe=%.1f mae=%.1f milestones=%s result=%s",
+             study["at"],favorable,adverse,[v for v in (100,150,200) if favorable>=v],status)
+    if status!="open" or end>=start+3600:state.pop("exit_study_v3",None)
+
+
 def _evaluate(o,r,bars,review):
     state=o.last_move
     now=r["at"]
@@ -959,6 +1062,12 @@ def _evaluate(o,r,bars,review):
     conflict=r.get("signal_conflict",False)
     seq=sequence_side(state,r)
     if alerts.observe(state,one,bars):o.save_trend_state()
+    if state.get("exit_study_v3"):
+        try:
+            protection_study(state,one,bars)
+        except (ValueError,TypeError,KeyError,IndexError,ArithmeticError):
+            LOG.warning("BTC_PROTECT_STUDY_INVALID")
+            state.pop("exit_study_v3",None)
     s=state.get(KEY)
     for key in list(state):
         if isinstance(key,str) and key.startswith("follow_audit_"):
@@ -1173,6 +1282,10 @@ def _evaluate(o,r,bars,review):
             if (s.get("priority") or {}).get("closed_turn"):
                 title+=" · 상위 추세 미확인"
             review["checks"]["trigger"]=s["trigger"]
+            try:
+                msg=price_notice(r,s,msg)
+            except (KeyError,ValueError,TypeError,ArithmeticError,AttributeError):
+                LOG.warning("BTC_EXIT_FALLBACK",exc_info=True)
         expires=datetime.fromtimestamp(now+60,KST).strftime("%H:%M:%S")
         body=msg.replace("진입 검토 ","진입가 검토 ").replace("손절·무효 ","손절가·무효 ").replace("목표 1차 ","목표가 1차 ")
         if s.get("pressure"):
@@ -1202,6 +1315,9 @@ def _evaluate(o,r,bars,review):
             if s.get("trigger"):
                 if (s.get("priority") or {}).get("sequence"):state["seq_sent"]=one["last_close_epoch"]
                 state["break_notice"]=alerts.notice(state.get("break_notice"),now,s)
+                d=s["d"]
+                worst=d*ceil((d*s["trigger"]+min(10,one["atr14"]*.15))*10)/10
+                state["exit_study_v3"]=dict(at=now,d=d,worst=worst,stop=s["stop"],target=s["t1"])
                 review["decision"]="conditional_sent"
                 o.save_trend_state()
                 return
